@@ -18,7 +18,7 @@ function normalizeTagName(raw) {
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, symlinkSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
@@ -41,6 +41,7 @@ import {
   /** 收藏夹置顶 */ collectionPin, collectionPinOrder, collectionSwap, collectionOrder, collectionRule,
 } from './lib/gallery.mjs'
 import { bridgePaths, dropToInbox, ensureBridge, exportDataset, ingestOutputs, trainStatus } from './lib/trainer.mjs'
+import { TAG_ALIAS } from './lib/tagalias.mjs'
 import { depsSnapshot, chromeExe, pixivScrollDir, playwrightCoreDir, loginPlaywrightStatus, installPlaywrightCore } from './lib/deps.mjs'
 
 /** 刷Pixiv 是否真的作为插件被 DSH 加载（profile node_modules 里有它），而不是只剩源码目录 */
@@ -169,9 +170,27 @@ import { downloadWork, guessRoot, mapPool } from './lib/downloader.mjs'
 // runFastRound 同样按 mtime 动态加载，改 lib/fastrun.mjs 后无需重启插件
 import { buildTaste } from './lib/taste.mjs'
 import { analyzeStyleProfile, sanitizeTasteStyle } from './lib/vision.mjs'
-import { allPresets, activePreset, savePreset, deletePreset, presetToScrollPatch, normalizePreset } from './lib/presets.mjs'
+/* 预设按 mtime 动态加载：改 lib/presets.mjs 后不必重启宿主。
+   2026-12-12 调壁纸门槛时踩到 —— 静态 import 一直用旧门槛，改完 /presets 还是旧值。 */
+import * as __presetsStatic from './lib/presets.mjs'
+let __presetsMod = { mt: -1, mod: __presetsStatic }
+async function refreshPresets() {
+  try {
+    const f = fileURLToPath(new URL('./lib/presets.mjs', import.meta.url))
+    const mt = statSync(f).mtimeMs
+    if (mt === __presetsMod.mt) return __presetsMod.mod
+    __presetsMod = { mt, mod: await import(pathToFileURL(f).href + '?m=' + Math.round(mt)) }
+  } catch { /* 读不到就继续用已加载的那份 */ }
+  return __presetsMod.mod
+}
+const allPresets = (...a) => __presetsMod.mod.allPresets(...a)
+const activePreset = (...a) => __presetsMod.mod.activePreset(...a)
+const savePreset = (...a) => __presetsMod.mod.savePreset(...a)
+const deletePreset = (...a) => __presetsMod.mod.deletePreset(...a)
+const presetToScrollPatch = (...a) => __presetsMod.mod.presetToScrollPatch(...a)
+const normalizePreset = (...a) => __presetsMod.mod.normalizePreset(...a)
 import { pageImage, pageImageFull, workMeta, authorLatest, prunePageCache, setCredentialSource, ensureUgoiraFrames, ensureUgoiraAnim, localUgoiraFrames, isUgoira, ugoiraFrame, setZipTool, thumbImage, pixivHeaders } from './lib/pixivpages.mjs'
-import { proxiedRequest, proxiedGet, proxiedJson, netStats, detectProxy, currentRoute, routeReport, imageDirectStats, setDirectImageLogger, setDirectImageEnabled, isDirectImageEnabled } from './lib/net.mjs'
+import { proxiedRequest, proxiedGet, proxiedJson, netStats, detectProxy, currentRoute, routeReport, imageDirectStats, setDirectImageLogger, setDirectImageEnabled, isDirectImageEnabled, tunnelInfo, setProxyProvider } from './lib/net.mjs'
 import { ensureThumb } from './lib/thumbs.mjs'
 import {
   GALLERY_WORKSPACE_NAME, GALLERY_WORKSPACE_TITLE, GALLERY_WORKSPACE_LEGACY,
@@ -189,7 +208,7 @@ const MAX_BODY = 1024 * 1024
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const WORK_CONCURRENCY = Math.max(1, Number(process.env.PIXIV_GALLERY_WORK_CONCURRENCY) || 3)
 
-const GALLERY_VERSION = '1.7.9'
+const GALLERY_VERSION = '1.8.0'
 const GALLERY_REPO = 'https://github.com/splanternQAQ/dsh-pixiv-Kindred-Gallery'
 /* 本次 DSH 启动的身份：前端拿它判断「检索对话要不要清」（换进程＝算一次新的 DSH） */
 const BOOT_ID = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7)
@@ -296,10 +315,104 @@ function lookupHomeBg(home) {
   return ''
 }
 
-/** 从文件头读宽高（png / jpg / webp），只为给前端一句「这张是 1900×400」的提示 */
+/* ───────── 顶栏横幅多图库（轮播 / 时段 / gif） ─────────
+   落盘：<galleryHome>/backgrounds/banners/<id>.<ext>，元数据在同一个目录的 index.json。
+   放在画廊数据目录里，重装插件、换盘都不丢。 */
+function bannersDir(home) { return join(home, 'backgrounds', 'banners') }
+function bannerIndexPath(home) { return join(bannersDir(home), 'index.json') }
+const BANNER_MAX_ITEMS = 30
+const BANNER_MAX_SEGMENTS = 7
+
+/* 内置横幅：随插件一起装进 assets/backgrounds，作为默认轮换列表。
+   删不掉，只能隐藏（/tipbar/hide）；出处写在 credit / url 上，管理弹窗里会显示。 */
+const BUILTIN_BANNERS = [
+  { id: 'builtin1', file: join('backgrounds', 'b7.jpg'), name: '《星空列车与白的旅行》音理', credit: '《星空列车与白的旅行》', url: 'https://store.steampowered.com/app/1567800' },
+  { id: 'builtin2', file: join('backgrounds', 'b8.jpg'), name: '《方舟指令》雪女', credit: '画师 · Pixiv', url: 'https://www.pixiv.net/artworks/70991416' },
+  { id: 'builtin3', file: join('backgrounds', 'b9.jpg'), name: '《点兔》全家福', credit: 'TV 动画《请问您今天要来点兔子吗？》', url: 'https://x.com/usagi_anime/status/1342825001867649025' },
+  { id: 'builtin4', file: join('backgrounds', 'b10.jpg'), name: '《碧蓝航线》萨福克和诺福克泳装', credit: '画师 · Pixiv', url: 'https://www.pixiv.net/artworks/63603580' },
+  { id: 'builtin5', file: join('backgrounds', 'tipbar.jpg'), name: '《NEW GAME！》凉风青叶', credit: '《NEW GAME！》TV 动画', url: 'https://www.bilibili.com/bangumi/media/md5027' },
+]
+let builtinBannerCache = null
+function builtinBanners() {
+  if (builtinBannerCache) return builtinBannerCache
+  builtinBannerCache = BUILTIN_BANNERS.map((b) => {
+    const abs = join(PLUGIN_DIR, 'assets', b.file)
+    let bytes = 0, w = null, h = null, ext = 'jpg'
+    try {
+      const buf = readFileSync(abs)
+      bytes = buf.length
+      ext = bannerExtOf(buf) || 'jpg'
+      const dim = probeImageSize(buf, ext)
+      if (dim) { w = dim.width; h = dim.height }
+    } catch { /* 素材不在就跳过这张 */ }
+    return { id: b.id, ext, w, h, bytes, name: b.name, credit: b.credit, url: b.url, builtin: true, path: abs }
+  }).filter((x) => x.bytes > 0)
+  return builtinBannerCache
+}
+function builtinById(id) { return builtinBanners().find((b) => b.id === id) || null }
+
+function hhmmOf(v) {
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(String(v || '').trim())
+  return m ? (String(m[1]).padStart(2, '0') + ':' + m[2]) : ''
+}
+function clampInt(v, lo, hi, dft) {
+  const n = Math.round(Number(v))
+  return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : dft
+}
+function readBannerIndex(home) {
+  const base = { items: [], hidden: [], intervalMs: 5000, segments: [], mode: 'order' }
+  let raw
+  try { raw = JSON.parse(readFileSync(bannerIndexPath(home), 'utf8')) } catch { return base }
+  if (!raw || typeof raw !== 'object') return base
+  const items = (Array.isArray(raw.items) ? raw.items : [])
+    .filter((x) => x && /^[a-z0-9]{4,40}$/i.test(String(x.id || '')))
+    .map((x) => ({
+      id: String(x.id),
+      ext: /^(jpg|jpeg|png|webp|gif)$/i.test(String(x.ext || '')) ? String(x.ext).toLowerCase() : 'jpg',
+      w: Number(x.w) || null,
+      h: Number(x.h) || null,
+      bytes: Number(x.bytes) || 0,
+      name: String(x.name || '').slice(0, 80),
+      addedAt: Number(x.addedAt) || 0,
+    }))
+    .filter((x) => existsSync(join(bannersDir(home), x.id + '.' + x.ext)))
+  const builtinIds = new Set(builtinBanners().map((b) => b.id))
+  const hidden = (Array.isArray(raw.hidden) ? raw.hidden : []).map(String).filter((id) => builtinIds.has(id))
+  const validIds = new Set([...builtinIds, ...items.map((x) => x.id)])
+  const segments = (Array.isArray(raw.segments) ? raw.segments : []).slice(0, BANNER_MAX_SEGMENTS)
+    .map((s) => ({
+      from: hhmmOf(s && s.from),
+      to: hhmmOf(s && s.to),
+      ids: (Array.isArray(s && s.ids) ? s.ids : []).map(String).filter((id) => validIds.has(id)),
+    }))
+    .filter((s) => s.from && s.to)
+  return {
+    items,
+    hidden,
+    intervalMs: clampInt(raw.intervalMs, 2000, 120000, 5000),
+    segments,
+    mode: raw.mode === 'random' ? 'random' : 'order',
+  }
+}
+function writeBannerIndex(home, obj) {
+  try { mkdirSync(bannersDir(home), { recursive: true }) } catch { /* 目录已存在 */ }
+  try { writeFileSync(bannerIndexPath(home), JSON.stringify(obj, null, 2) + '\n') } catch { /* 落盘失败下次再说 */ }
+}
+function bannerExtOf(buf) {
+  const head = buf.subarray(0, 12)
+  if (head[0] === 0xff && head[1] === 0xd8) return 'jpg'
+  if (head[0] === 0x89 && head[1] === 0x50) return 'png'
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'webp'
+  const sig = buf.subarray(0, 6).toString('ascii')
+  if (sig === 'GIF87a' || sig === 'GIF89a') return 'gif'
+  return ''
+}
+
+/** 从文件头读宽高（png / jpg / webp / gif），只为给前端一句「这张是 1900×400」的提示 */
 function probeImageSize(buf, ext) {
   try {
     if (ext === 'png' && buf.length > 24) return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) }
+    if (ext === 'gif' && buf.length > 10) return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) }
     if (ext === 'jpg') {
       let i = 2
       while (i + 9 < buf.length) {
@@ -323,13 +436,34 @@ function probeImageSize(buf, ext) {
   return null
 }
 
+/** 近期 R18 倾向：最近 6 轮推送里 R18 作品占的比（0~1）。
+    壁纸类要不要收 R18 由它决定 —— 一直在收 R18 的人，壁纸轮也大概率继续给；纯安全向的人基本不打扰。
+    轮次汇总里没有 count/r18（那些字段只在单轮的 candidates 里），所以这里直接读最近几轮的 items。 */
+function recentR18Ratio(pixiv, st) {
+  try {
+    const names = (Array.isArray(st?.roundOrder) && st.roundOrder.length ? st.roundOrder : Object.keys(st?.rounds || {})).slice(0, 6)
+    let tot = 0
+    let r18 = 0
+    for (const n of names) {
+      let rd = null
+      try { rd = loadRound(pixiv, n) } catch { rd = null }
+      const items = Array.isArray(rd?.items) ? rd.items : []
+      tot += items.length
+      for (const it of items) if (String(it?.rating || "").toLowerCase() === "r18") r18 += 1
+    }
+    if (tot >= 20) return Math.max(0, Math.min(1, r18 / tot))
+  } catch { /* 读不出来就按中性处理 */ }
+  return 0.3
+}
+
 function sendFile(file) {
   try {
     const st = statSync(file)
     /* 缩略图/动图/原图都是按内容寻址的落盘文件：给 ETag + 长缓存，来回翻页不再重复下载，
        文件被重新渲染后 mtime/size 变了，ETag 跟着变，浏览器最多等一天就会换。 */
     const etag = '"' + st.size.toString(16) + '-' + Math.round(st.mtimeMs).toString(16) + '"'
-    return { status: 200, body: readFileSync(file), type: fileMime(file), cache: 'public, max-age=86400', headers: { etag } }
+    const buf = readFileSync(file)
+    return { status: 200, body: buf, type: fileMime(file), cache: 'public, max-age=86400', headers: { etag, 'content-length': String(buf.length) } }
   } catch {
     return { status: 404, body: Buffer.alloc(0), type: 'text/plain' }
   }
@@ -347,6 +481,12 @@ function makeApi(deps) {
   const { ctx, log, stateRef, reloadCtl } = deps
   const pixiv = pixivHome(ctx)
   const home = galleryHome(ctx)
+  /* 下载落点：跟着设置里的 downloadRoot 走；留空就退回画廊家目录的 Download。
+     作品库扫描、下载、打开目录都必须用这一个口径，否则换了盘作品库会认不到已下载的作品。 */
+  const dlRoot = () => {
+    const cfg = String((stateRef.state.config || {}).downloadRoot || '').trim()
+    return cfg ? resolve(cfg) : join(home, 'Download')
+  }
   // 让 pixivpages 用刷Pixiv 的登录 cookie 取分页图（sl=6 的 R-18 不带 cookie 会 404）
   setCredentialSource(pixiv)
   const cfgFile = join(home, 'gallery.json')
@@ -384,10 +524,12 @@ function makeApi(deps) {
     }
     if (async_bg) { try { setImmediate(run) } catch { run() } } else run()
   }
-  const runtimeBits = () => {
+  /* 4 秒内的快照直接复用；超过 4 秒也不再阻塞请求：
+     先把上一份交出去（首屏要的是立刻有东西），后台重算一次补上。
+     写盘会让 rtBits 归零，所以「刚改完看到旧值」不会发生。 */
+  const computeRt = () => {
     const now = Date.now()
-    if (rtBits.lib && now - rtBits.at < 4000) return rtBits
-    const lib = markUgoira(listLibraryCached(pixiv, load(), { extraRoot: join(home, 'Download') }))
+    const lib = markUgoira(listLibraryCached(pixiv, load(), { extraRoot: dlRoot() }))
     let bytes = diskBytesWarm >= 0 ? diskBytesWarm : 0
     {
       const now2 = Date.now()
@@ -408,6 +550,20 @@ function makeApi(deps) {
     rtBits = { at: now, lib, bytes, count }
     return rtBits
   }
+  let rtBusy = false
+  const runtimeBits = () => {
+    const now = Date.now()
+    if (rtBits.lib) {
+      if (now - rtBits.at < 4000) return rtBits
+      if (!rtBusy) {
+        rtBusy = true
+        const run = () => { try { computeRt() } catch { /* ignore */ } finally { rtBusy = false } }
+        try { setImmediate(run) } catch { rtBusy = false; run() }
+      }
+      return rtBits
+    }
+    return computeRt()
+  }
   const dropRuntimeBits = () => { rtBits = { at: 0, lib: null, bytes: 0, count: 0 } }
   // 任何写盘都让 /library 的 8 秒缓存失效，否则刚建/刚加入的收藏夹在作品库里要等 8 秒才出现
 /* /library 整份响应缓存：那份 enrich（applyWorkMeta + shareTagEdits + applyGradeEdits + dlStateOf，近 800 件）
@@ -415,8 +571,60 @@ function makeApi(deps) {
    任何写盘（save）或显式清库缓存都会把序号 +1 让它失效，再加 3 秒 TTL 兜住进程外的改动（手工删文件、别的窗口落盘）。 */
 let LIB_RES = null
 let LIB_RES_SEQ = 0
-const libResDrop = () => { LIB_RES = null; LIB_RES_SEQ += 1 }
+/* /library 的「先给旧值、后台重算」：过期时把上一份 payload 直接交出去，
+   再让 handler 自己走一趟重算。重算期间所有请求继续拿旧的。 */
+let libBgIdle = true
+/* 组库过程中自己也会写盘（AI 收藏夹自动收录、自动下载入队），
+   那几次失效不该把刚算好、马上要塞回去的整份结果作废 —— 否则每来一次请求都要重建一次。
+   外部写盘（用户改评分/收藏夹）不受影响，仍然立刻失效。 */
+let libBuilding = false
+/* 冷启动落地缓存（A）：组一次库要 0.68 秒，进程刚起来时不该让主人等这一下。
+   把算好的整份结果连同「输入指纹」写到磁盘，下次进程起来先读它交差，后台再按新数据重算。
+   指纹 = gallery.json 的修改时间 + 作品根目录的修改时间：任一变了就整份不信任。 */
+const libDiskFile = () => join(home, '.cache', 'library-payload.json')
+let libDiskWrittenAt = 0
+const libSig = () => {
+  let a = 0
+  let b = 0
+  try { a = statSync(cfgFile).mtimeMs } catch { /* ignore */ }
+  try { b = statSync(dlRoot()).mtimeMs } catch { /* ignore */ }
+  return a + '|' + b
+}
+const libDiskRead = () => {
+  try {
+    const f = libDiskFile()
+    if (!existsSync(f)) return null
+    const raw = JSON.parse(readFileSync(f, 'utf8'))
+    if (!raw || !raw.payload || !Array.isArray(raw.payload.works)) return null
+    /* 不拿 gallery.json 的 mtime 当门槛：插件后台会持续小写盘（补全元数据、动图标记），
+       那个时间戳几乎永远在变，真按它判就等于从不命中。
+       改成「十分钟内的落盘先用」——紧接着一定会排一次后台重算，数据很快就补正。 */
+    if (!raw.at || Date.now() - Number(raw.at) > 10 * 60 * 1000) return null
+    return raw.payload
+  } catch { return null }
+}
+const libDiskWrite = (payload) => {
+  try {
+    if (Date.now() - libDiskWrittenAt < 5 * 60 * 1000) return
+    const f = libDiskFile()
+    mkdirSync(dirname(f), { recursive: true })
+    writeFileSync(f, JSON.stringify({ sig: libSig(), at: Date.now(), payload }))
+    libDiskWrittenAt = Date.now()
+  } catch { /* ignore */ }
+}
+const libResDrop = () => {
+  if (libBuilding) return
+  LIB_RES = null
+  LIB_RES_SEQ += 1
+  try { STATUS_MEMO = null } catch { /* 声明前被调用时忽略 */ }
+}
 const resetLibAll = () => { try { resetLibraryCache() } catch { /* ignore */ } libResDrop() }
+/* /status 是 2.5 秒一次的轮询：它里面既有一次「低分回收」（会删文件 + 写盘），
+   又有两遍全树扫描。前者每轮询都跑等于在读接口里做破坏性写，后者每次都白算一遍。
+   这里拆成「回收 60 秒最多一次」+「摘要 2 秒复用」，写盘时由 libResDrop 一起失效。 */
+let STATUS_MEMO = null
+let STATUS_MEMO_AT = 0
+let LAST_SWEEP_AT = 0
 
   const save = () => { stateRef.state = saveState(home, stateRef.state); resetLibAll(); dropRuntimeBits(); return stateRef.state }
   // 全局去重迁移：把历史轮次 / 作品目录里出现过的作品 id 补进 collectedIds（只做一次，之后增量维护）
@@ -472,7 +680,7 @@ const resetLibAll = () => { try { resetLibraryCache() } catch { /* ignore */ } l
       const st = load()
       /* 以「作品库里 downloaded=true 且目录真的还在」为准：
          已下原图的作品由 /thumb 第 4 级兜底读本地原图，封面不依赖 thumbs。 */
-      const lib = listLibraryCached(pixiv, st, { extraRoot: join(home, 'Download') })
+      const lib = listLibraryCached(pixiv, st, { extraRoot: dlRoot() })
       const trashed = new Set(Object.values(st?.trash || {}).flatMap((b) => Object.keys(b || {})))
       const ids = new Set()
       for (const w of (lib?.works || [])) {
@@ -558,9 +766,33 @@ const reRenderRound = async (round) => {
    * 采集限流：把「已在作品库 / 同作者超次数 / 作者没新作」的作品从这一轮里删掉。
    * 返回计划与执行结果；dryRun=true 只看不动盘。
    */
-  const enforceCollect = async (round, { dryRun = false } = {}) => {
+  const enforceCollect = async (round, { dryRun = false, skipAuthorRules = null } = {}) => {
     const state = load()
     const rules = collectRules(state)
+    /* 2026-12-12：壁纸轮不吃「作者多样性」这三条规则。
+       壁纸区是典型的"少数画师承包"生态（同一人一次性发 20 张 4K 壁纸很常见），
+       卡片数/天数/没新作这三条会把它整轮删到只剩 1~4 张 —— 实测连跑就是 16,0,0,0,0。
+       这三条本意是"别总推同一个人"，而壁纸轮首先要凑满一屏能用的壁纸，
+       所以只在壁纸轮豁免它们（已在作品库 / 本轮已评分这些照旧生效）。 */
+    let skipAuthor = skipAuthorRules
+    if (skipAuthor === null) {
+      skipAuthor = false
+      try {
+        const nm = String((loadRound(pixiv, round) || {}).data?.preset || '')
+        if (nm) {
+          const list = await refreshPresets()
+          const p = (list || []).find((x) => String(x.name || '') === nm)
+          const ratio = String(p?.ratio || '')
+          skipAuthor = ratio === 'wide' || ratio === 'tall' || /壁纸|壁紙|wallpaper/i.test(nm)
+        }
+      } catch { /* 预设读不到就按原规则走 */ }
+    }
+    if (skipAuthor) {
+      rules.cardLimit.on = false
+      rules.dayLimit.on = false
+      rules.staleGuard.on = false
+      log('采集限流：' + round + ' 是壁纸轮 —— 作者卡片数/天数/没新作三条规则本轮不参与淘汰（只做作品去重）')
+    }
     let metas = {}
     if (rules.staleGuard.on) {
       const r = loadRound(pixiv, round)
@@ -697,7 +929,7 @@ const reRenderRound = async (round) => {
       isR18 = Number(mark?.xRestrict) >= 1
       if (!isR18 && round) {
         try {
-          const rd = loadRound(pixiv, st, round)
+          const rd = loadRound(pixiv, round)
           const it = (rd?.items || []).find((x) => String(x.id) === String(id))
           isR18 = Boolean(it && (Number(it.xRestrict) >= 1 || it.rating === 'r18'))
         } catch { }
@@ -822,7 +1054,393 @@ const reRenderRound = async (round) => {
     }
   }
 
+  /* ── 口味报告 → PDF（主人 2026-12-11）─────────────────────────────
+     不再拉起报告会话：读取账号偏好之后直接出一份 PDF，放在 <home>/reports/，
+     前端给一个「查看生成的报告」按钮，点了就在资源管理器里定位到这份文件。
+     链路只用 Windows 自带的 Edge headless 打印，不依赖 pandoc / Word。 */
+  const REPORTS_DIR = join(home, 'reports')
+  const REPORT_LATEST = join(REPORTS_DIR, 'latest.json')
+
+  const htmlEscape = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
+
+  /* 报告里的行内标记：`代码`、**粗体**、[文字](链接) */
+  const mdInline = (s) => htmlEscape(s)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>')
+
+  /* 够用的 Markdown → HTML：标题 / 表格 / 列表 / 引用 / 分隔线 / 段落。
+     报告是自家生成的，只用到这里出现的语法，不追求通用。 */
+  const mdToHtmlBody = (md) => {
+    const lines = String(md ?? '').replace(/\r\n/g, '\n').split('\n')
+    const out = []
+    const isTableRow = (l) => /^\s*\|.*\|\s*$/.test(l)
+    const splitCells = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((x) => x.trim())
+    let i = 0
+    while (i < lines.length) {
+      const line = lines[i]
+      if (!line.trim()) { i++; continue }
+      /* 表格：表头 + |---|---| 分隔行 + 若干行 */
+      if (isTableRow(line) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+        const head = splitCells(line)
+        i += 2
+        const rows = []
+        while (i < lines.length && isTableRow(lines[i])) { rows.push(splitCells(lines[i])); i++ }
+        out.push('<table><thead><tr>' + head.map((c) => `<th>${mdInline(c)}</th>`).join('') + '</tr></thead><tbody>'
+          + rows.map((r) => '<tr>' + r.map((c) => `<td>${mdInline(c)}</td>`).join('') + '</tr>').join('') + '</tbody></table>')
+        continue
+      }
+      /* 标题 */
+      const h = /^(#{1,4})\s+(.*)$/.exec(line)
+      if (h) { const lv = h[1].length; out.push(`<h${lv}>${mdInline(h[2])}</h${lv}>`); i++; continue }
+      /* 分隔线 */
+      if (/^\s*(---+|\*\*\*+)\s*$/.test(line)) { out.push('<hr>'); i++; continue }
+      /* 引用 */
+      if (/^\s*>/.test(line)) {
+        const buf = []
+        while (i < lines.length && /^\s*>/.test(lines[i])) { buf.push(lines[i].replace(/^\s*>\s?/, '')); i++ }
+        out.push('<blockquote>' + buf.map(mdInline).join('<br>') + '</blockquote>')
+        continue
+      }
+      /* 列表 */
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const items = []
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) { items.push(lines[i].replace(/^\s*[-*+]\s+/, '')); i++ }
+        out.push('<ul>' + items.map((x) => `<li>${mdInline(x)}</li>`).join('') + '</ul>')
+        continue
+      }
+      /* 段落：吃到空行或下一个块级标记为止 */
+      const buf = []
+      while (i < lines.length && lines[i].trim()
+        && !/^(#{1,4})\s/.test(lines[i]) && !isTableRow(lines[i])
+        && !/^\s*[-*+]\s+/.test(lines[i]) && !/^\s*>/.test(lines[i])) { buf.push(lines[i]); i++ }
+      out.push('<p>' + buf.map(mdInline).join('<br>') + '</p>')
+    }
+    return out.join('\n')
+  }
+
+  const reportHtmlDoc = (body, title) => [
+    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
+    `<title>${htmlEscape(title)}</title>`,
+    '<style>',
+    '@page { size: A4; margin: 18mm 16mm 16mm; }',
+    'html,body { margin:0; padding:0; }',
+    'body { font-family:"Microsoft YaHei","PingFang SC","Segoe UI",sans-serif; font-size:11pt; line-height:1.7; color:#1f2328; -webkit-print-color-adjust:exact; print-color-adjust:exact; }',
+    'h1 { font-size:20pt; margin:0 0 14px; padding-bottom:8px; border-bottom:2px solid #e3b7c0; }',
+    'h2 { font-size:14.5pt; margin:20px 0 8px; padding-left:8px; border-left:4px solid #e3b7c0; page-break-after:avoid; }',
+    'h3 { font-size:12.5pt; margin:14px 0 6px; page-break-after:avoid; }',
+    'p { margin:6px 0; }',
+    'ul { margin:6px 0 6px 18px; padding:0; }',
+    'li { margin:2px 0; }',
+    'table { border-collapse:collapse; width:100%; margin:8px 0 12px; font-size:9.5pt; }',
+    'th,td { border:1px solid #cfd4da; padding:4px 6px; text-align:left; vertical-align:top; }',
+    'th { background:#f6ecee; font-weight:700; }',
+    'tr { break-inside:avoid; }',
+    'code { background:#f3f4f6; padding:1px 4px; border-radius:3px; font-size:9.5pt; }',
+    'blockquote { margin:8px 0; padding:6px 10px; background:#faf6f7; border-left:3px solid #e3b7c0; color:#555; }',
+    'hr { border:0; border-top:1px solid #e5e7eb; margin:16px 0; }',
+    'a { color:#9a5b6b; text-decoration:none; }',
+    '</style></head><body>',
+    body,
+    '</body></html>',
+  ].join('\n')
+
+  const buildReportPdf = async (md, title = '口味画像报告') => {
+    const edge = [
+      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+      'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    ].find((f) => { try { return existsSync(f) } catch { return false } })
+    if (!edge) return { ok: false, error: '没找到 Microsoft Edge，打印不了 PDF' }
+    try { mkdirSync(REPORTS_DIR, { recursive: true }) } catch (e) { return { ok: false, error: '建 reports 目录失败：' + String(e?.message ?? e) } }
+    const now = new Date()
+    const pad = (n) => String(n).padStart(2, '0')
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+    const base = join(REPORTS_DIR, `口味报告-${stamp}`)
+    const htmlPath = `${base}.html`
+    const pdfPath = `${base}.pdf`
+    try {
+      writeFileSync(htmlPath, reportHtmlDoc(mdToHtmlBody(md), title), 'utf8')
+    } catch (e) { return { ok: false, error: '写 HTML 失败：' + String(e?.message ?? e) } }
+    /* Edge 的临时 profile 放系统临时目录、每次换名：留在 reports 里既占几十 MB，
+       残留的单例锁还会让下一次打印直接卡住 */
+    const tmpRoot = process.env.TEMP || process.env.TMP || REPORTS_DIR
+    const profileDir = join(tmpRoot, 'pg-edge-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8))
+    /* 先试 --headless=new；老版本 Edge 认不出时退回 --headless 再来一遍 */
+    for (const headless of ['--headless=new', '--headless']) {
+      const args = [
+        headless, '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+        `--user-data-dir=${profileDir}`, '--no-pdf-header-footer', '--virtual-time-budget=4000',
+        `--print-to-pdf=${pdfPath}`, pathToFileURL(htmlPath).href,
+      ]
+      await new Promise((done) => {
+        let settled = false
+        let ps = null
+        const finish = () => { if (!settled) { settled = true; clearTimeout(timer); done() } }
+        const timer = setTimeout(() => { try { ps?.kill() } catch { /* ignore */ } finish() }, 30000)
+        try { ps = spawn(edge, args, { windowsHide: true, stdio: 'ignore' }) } catch { finish(); return }
+        ps.on('close', finish)
+        ps.on('error', finish)
+      })
+      if (existsSync(pdfPath)) break
+    }
+    try { rmSync(profileDir, { recursive: true, force: true }) } catch { /* 临时 profile 删不掉不影响报告 */ }
+    if (!existsSync(pdfPath)) return { ok: false, error: 'Edge 没有产出 PDF', html: htmlPath }
+    let size = 0
+    try { size = statSync(pdfPath).size } catch { /* ignore */ }
+    const info = { ok: true, pdf: pdfPath, html: htmlPath, name: `口味报告-${stamp}.pdf`, title, at: new Date(now).toISOString(), size }
+    try { writeJson(REPORT_LATEST, info) } catch { /* ignore */ }
+    /* 只留最近 10 份（PDF + 同名 HTML），免得 reports 无限长大 */
+    try {
+      const bases = [...new Set(readdirSync(REPORTS_DIR)
+        .filter((f) => f.startsWith('口味报告-') && /\.(pdf|html)$/.test(f))
+        .map((f) => f.replace(/\.(pdf|html)$/, '')))].sort()
+      for (const b of bases.slice(0, Math.max(0, bases.length - 10))) {
+        try { rmSync(join(REPORTS_DIR, b + '.pdf'), { force: true }) } catch { /* ignore */ }
+        try { rmSync(join(REPORTS_DIR, b + '.html'), { force: true }) } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+    return info
+  }
+
+  /* 最新一份报告（latest.json 丢了就扫目录兜底） */
+  const latestReport = () => {
+    try {
+      const j = readJson(REPORT_LATEST, null)
+      if (j && j.pdf && existsSync(j.pdf)) return j
+    } catch { /* ignore */ }
+    try {
+      const names = readdirSync(REPORTS_DIR).filter((f) => /\.pdf$/i.test(f)).sort()
+      const last = names[names.length - 1]
+      if (last) {
+        const pdf = join(REPORTS_DIR, last)
+        const st = statSync(pdf)
+        return { ok: true, pdf, html: pdf.replace(/\.pdf$/, '.html'), name: last, title: '口味画像报告', at: new Date(st.mtimeMs).toISOString(), size: st.size }
+      }
+    } catch { /* ignore */ }
+    return null
+  }
+
+  /* 历史报告列表：文件名带时间戳，按名字倒序就是最新在前 */
+  const listReports = () => {
+    const out = []
+    try {
+      for (const f of readdirSync(REPORTS_DIR)) {
+        if (!/\.pdf$/i.test(f)) continue
+        const pdf = join(REPORTS_DIR, f)
+        try {
+          const st = statSync(pdf)
+          const d = new Date(st.mtimeMs)
+          const p2 = (n) => String(n).padStart(2, '0')
+          out.push({
+            pdf,
+            html: pdf.replace(/\.pdf$/i, '.html'),
+            name: f,
+            title: String(f).replace(/\.pdf$/i, ''),
+            size: st.size,
+            sizeText: st.size >= 1048576 ? (st.size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(st.size / 1024)) + ' KB',
+            at: d.toISOString(),
+            atText: `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`,
+          })
+        } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+    return out.sort((a, b) => String(b.name).localeCompare(String(a.name)))
+  }
+
+  /* ── 下载目录搬家（换盘）───────────────────────────────────────────
+     主人 2026-11-30：改下载地址就把旧目录里的作品搬过去。
+     做法是「逐件复制 → 校验大小 → 删源」，所以进程中途被杀也不丢东西：
+     下次重新扫一遍源目录，剩下的就是没搬完的，已搬过的目标文件会被识别跳过。
+     进度写 migrate.json，重启后前端据此问「要不要接着搬」。 */
+  const IMAGE_RE = /\.(jpe?g|png|webp|gif|avif|bmp)$/i
+  const migFile = join(home, 'migrate.json')
+  let MIG = (() => { try { return readJson(migFile, null) } catch { return null } })()
+  let MIG_BUSY = false
+  /* 改了下载地址但还没确认搬：设置页据此显示「把旧作品搬过去」按钮 */
+  let MIG_PENDING = (() => { try { return readJson(join(home, 'migrate-pending.json'), null) } catch { return null } })()
+  const migSave = () => { try { writeFileSync(migFile, JSON.stringify(MIG || {}, null, 2), 'utf8') } catch { /* ignore */ } }
+  const migRelOf = (root, rel) => (rel ? join(root, rel) : root)
+
+  /** 递归列出目录里的文件（相对路径 + 字节），跳过下载中的临时文件 */
+  const migWalk = (root, out = [], rel = '') => {
+    let ents = []
+    try { ents = readdirSync(rel ? join(root, rel) : root, { withFileTypes: true }) } catch { return out }
+    for (const e of ents) {
+      const r = rel ? rel + '/' + e.name : e.name
+      if (e.isDirectory()) { migWalk(root, out, r); continue }
+      if (!e.isFile()) continue
+      if (/\.(part|tmp|crdownload|xltd|aria2)$/i.test(e.name)) continue
+      let size = 0
+      try { size = statSync(migRelOf(root, r)).size } catch { size = 0 }
+      out.push({ rel: r, size })
+    }
+    return out
+  }
+
+  /** 源目录里有没有值得搬的东西（作品图片） */
+  const migHasWorks = (root) => {
+    if (!root || !existsSync(root)) return false
+    return migWalk(root).some((f) => IMAGE_RE.test(f.rel))
+  }
+
+  /** 把源目录里已经空掉的子目录清掉（不动非空目录） */
+  const migPruneEmpty = (root) => {
+    let ents = []
+    try { ents = readdirSync(root, { withFileTypes: true }) } catch { return }
+    for (const e of ents) {
+      if (!e.isDirectory()) continue
+      const d = join(root, e.name)
+      migPruneEmpty(d)
+      try { if (!readdirSync(d).length) rmSync(d, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  }
+
+  const migRun = async (tick = () => {}) => {
+    if (!MIG || MIG.phase !== 'run') return { ok: false, reason: '没有在跑的搬家' }
+    if (MIG_BUSY) return { ok: false, reason: '已经在搬了' }
+    MIG_BUSY = true
+    let lastSave = 0
+    try {
+      const from = String(MIG.from || '')
+      const to = String(MIG.to || '')
+      if (!from || !to) throw new Error('缺少源目录或目标目录')
+      if (resolve(from).toLowerCase() === resolve(to).toLowerCase()) throw new Error('源和目标是同一个目录')
+      mkdirSync(to, { recursive: true })
+      const files = migWalk(from)
+      /* 续搬时源里只剩没搬走的：total 要按「已搬 + 剩余」累计，否则进度会超过 100% */
+      MIG.doneFiles = Math.max(0, Number(MIG.doneFiles) || 0)
+      MIG.doneBytes = Math.max(0, Number(MIG.doneBytes) || 0)
+      MIG.total = MIG.doneFiles + files.length
+      MIG.totalBytes = MIG.doneBytes + files.reduce((s, f) => s + f.size, 0)
+      MIG.phase = 'run'
+      MIG.error = ''
+      MIG.updatedAt = new Date().toISOString()
+      migSave()
+      tick('要搬 ' + files.length + ' 个文件，共 ' + (MIG.totalBytes / 1048576).toFixed(1) + ' MB')
+      const tStart = Date.now()
+      const baseDone = MIG.doneFiles
+      const baseBytes = MIG.doneBytes
+      for (const f of files) {
+        if (!MIG || MIG.phase !== 'run') break
+        /* 当前正在处理哪个文件：进度卡直接显示，用户才知道「搬了多少、还在搬哪个」 */
+        MIG.current = f.rel
+        const s = migRelOf(from, f.rel)
+        const d = migRelOf(to, f.rel)
+        try {
+          let skip = false
+          if (existsSync(d)) {
+            try { skip = statSync(d).size === f.size } catch { skip = false }
+          }
+          if (!skip) {
+            mkdirSync(dirname(d), { recursive: true })
+            copyFileSync(s, d)
+            if (statSync(d).size !== f.size) throw new Error('复制不完整')
+          }
+          rmSync(s, { force: true })
+          MIG.doneFiles += 1
+          MIG.doneBytes += f.size
+        } catch (e) {
+          MIG.failed = Math.max(0, Number(MIG.failed) || 0) + 1
+          if (!MIG.error) MIG.error = f.rel + '：' + String(e?.message ?? e).slice(0, 140)
+        }
+        const nowMs = Date.now()
+        if (nowMs - lastSave > 250) {
+          lastSave = nowMs
+          MIG.updatedAt = new Date().toISOString()
+          const spent = Math.max(1, nowMs - tStart)
+          const movedBytes = MIG.doneBytes - baseBytes
+          const movedFiles = MIG.doneFiles - baseDone
+          /* 字节/秒：拿「本轮已搬字节 / 已耗时」算，续搬时也不会被历史时间摊薄 */
+          MIG.speed = Math.max(0, Math.round(movedBytes / (spent / 1000)))
+          MIG.speedFiles = Math.max(0, Math.round(movedFiles / (spent / 1000) * 10) / 10)
+          const restBytes = Math.max(0, MIG.totalBytes - MIG.doneBytes)
+          MIG.etaSec = MIG.speed > 0 ? Math.round(restBytes / MIG.speed) : null
+          MIG.elapsedMs = nowMs - (Number(MIG.startedAtMs) || nowMs)
+          migSave()
+        }
+      }
+      if (MIG && MIG.phase === 'run') {
+        migPruneEmpty(from)
+        MIG.phase = 'done'
+        MIG.updatedAt = new Date().toISOString()
+        MIG.finishedAt = new Date().toISOString()
+        migSave()
+        try { resetLibAll() } catch { /* ignore */ }
+        tick('搬完了：' + MIG.doneFiles + ' 个文件' + (MIG.failed ? '，失败 ' + MIG.failed + ' 个' : ''))
+      }
+      return { ok: true, migrate: MIG }
+    } catch (e) {
+      if (MIG) {
+        MIG.phase = 'error'
+        MIG.error = String(e?.message ?? e).slice(0, 200)
+        MIG.updatedAt = new Date().toISOString()
+        migSave()
+      }
+      throw e
+    } finally {
+      MIG_BUSY = false
+    }
+  }
+
+  /** 起一次新搬家（同源同目标重复调用不会重开） */
+  /* 搬家安全闸：只允许「画廊自己的下载落点」当源。
+     2026-11-30 事故复盘：旧实现拿 config.downloadRoot 当源，而它可能是 D:\ 这种盘符根，
+     结果整盘 16 万文件被逐件复制后删源。下面几条是硬闸，任何一条不过就不允许开搬。 */
+  const MIG_MAX_FILES = 30000
+  const MIG_MAX_BYTES = 40 * 1024 * 1024 * 1024
+  const migGuard = (f) => {
+    const norm = String(f || '').replace(/[\\/]+$/, '')
+    if (!norm) return '源目录为空'
+    /* 1) 盘符根一律拒绝 */
+    if (/^[a-zA-Z]:$/.test(norm)) return '拒绝把整个盘符当源目录（' + norm + '\\）'
+    /* 2) 系统与重要目录一律拒绝 */
+    const low = norm.toLowerCase()
+    /* 只看「紧跟在盘符后面的第一段」——C:\Windows、C:\Program Files、D:\$RECYCLE.BIN 这种。
+       不能用 includes 判中间段，否则画廊自己放在 C:\Users\... 下的 Download 也会被误杀。 */
+    const segs = low.split(/[\\/]+/).filter(Boolean)
+    const top = String(segs[1] || '')
+    const bannedTops = ['windows', 'program files', 'program files (x86)', 'programdata', '$recycle.bin', 'system volume information', 'users']
+    if (bannedTops.includes(top)) {
+      /* C:\Users 只拦「用户根」本身；C:\Users\xxx\... 下面允许（画廊家目录就在这里） */
+      if (top !== 'users' || segs.length <= 2) return '拒绝搬迁系统目录：' + norm
+    }
+    if (segs.length <= 2) return '拒绝把盘符根当源目录'
+    /* 3) 必须是画廊家目录下的 Download（或它下面） */
+    /* 下载根已可搬到别的盘：源目录允许在旧家目录 Download 或当前 dlRoot() 之内（盘符根仍被上面拦住） */
+    const srcRoots = [resolve(join(home, 'Download')), resolve(dlRoot())]
+    const homeLow = resolve(home).toLowerCase()
+    const inGallery = srcRoots.some((r) => { const rl = String(r).toLowerCase(); return low === rl || low.startsWith(rl + '\\') }) || low === homeLow
+    if (!inGallery) return '源目录必须在画廊下载目录内：' + srcRoots.join(' 或 ')
+    /* 4) 体量闸：文件数 / 字节数超限就拒绝（防止一次拖几十 GB） */
+    const files = migWalk(f)
+    if (files.length > MIG_MAX_FILES) return '源目录文件太多（' + files.length + ' > ' + MIG_MAX_FILES + '），拒绝搬家'
+    const bytes = files.reduce((s2, x) => s2 + (Number(x.size) || 0), 0)
+    if (bytes > MIG_MAX_BYTES) return '源目录太大（' + (bytes / 1073741824).toFixed(1) + ' GB），拒绝搬家'
+    return ''
+  }
+
+  const startMigrate = (from, to) => {
+    const f = resolve(String(from || ''))
+    const t = resolve(String(to || ''))
+    if (!existsSync(f)) return { ok: false, reason: '源目录不存在' }
+    if (f.toLowerCase() === t.toLowerCase()) return { ok: false, reason: '源和目标相同' }
+    const blocked = migGuard(f)
+    if (blocked) { log('搬家被拦下：' + blocked); return { ok: false, reason: blocked } }
+    if (MIG && MIG.phase === 'run' && resolve(MIG.to) === t && resolve(MIG.from) === f) return { ok: true, migrate: MIG, already: true }
+    MIG = {
+      id: 'm' + Date.now().toString(36),
+      from: f, to: t, phase: 'run',
+      total: 0, totalBytes: 0, doneFiles: 0, doneBytes: 0, failed: 0, error: '',
+      current: '', speed: 0, speedFiles: 0, etaSec: null, elapsedMs: 0,
+      startedAt: new Date().toISOString(), startedAtMs: Date.now(), updatedAt: new Date().toISOString(),
+    }
+    migSave()
+    void migRun((tx) => log('搬家：' + tx)).catch((e) => log('搬家失败：' + String(e?.message ?? e)))
+    return { ok: true, migrate: MIG }
+  }
+
   const diskFree = (p) => {
+
     try {
       const st = statfsSync(p)
       return Number(st.bavail) * Number(st.bsize)
@@ -926,7 +1544,9 @@ const sweepLowScoreTrash = (state) => {
 const probeNetwork = async () => {
     const cfg = readJson(join(pixiv, 'config.json'), {})
     const want = String(cfg.proxyUrl || '').trim()
-    const ports = [7890, 7891, 7897, 10809, 1080, 8080]
+    let tunnel = { on: false, name: '' }
+    try { tunnel = tunnelInfo() } catch { /* ignore */ }
+    const ports = [7890, 7891, 7892, 7897, 10809, 1080, 8080]
     const open = []
     for (const p of ports) { if (await portOpen(p)) open.push(p) }
     /* 和真正抓图走同一条链路（routeRequest：直连优先 → 代理 → 报错），
@@ -936,17 +1556,17 @@ const probeNetwork = async () => {
       const res = await proxiedGet('https://www.pixiv.net/robots.txt', { headers: pixivHeaders('https://www.pixiv.net/'), timeout: 15000 })
       const ms = Date.now() - t0
       if (!(res.status >= 200 && res.status < 400)) {
-        return { ok: false, error: 'pixiv 返回 ' + res.status, ms, proxy: '', route: '', direct: false, vpnPorts: open, configProxy: want, routes: routeReport() }
+        return { ok: false, error: 'pixiv 返回 ' + res.status, ms, proxy: '', route: '', direct: false, vpnPorts: open, configProxy: want, routes: routeReport(), tunnel }
       }
       const route = currentRoute()
-      return { ok: true, ms, status: res.status, proxy: route, route, direct: !route, directOk: !route, vpnPorts: open, configProxy: want, routes: routeReport() }
+      return { ok: true, ms, status: res.status, proxy: route, route, direct: !route, directOk: !route, vpnPorts: open, configProxy: want, routes: routeReport(), tunnel }
     } catch (e) {
       const msg = String(e?.message ?? e).slice(0, 200)
       return {
         ok: false, error: msg, ms: Date.now() - t0,
         timeout: /超时|timed out|ETIMEDOUT/i.test(msg),
         proxy: '', route: '', direct: false,
-        vpnPorts: open, configProxy: want, routes: routeReport(),
+        vpnPorts: open, configProxy: want, routes: routeReport(), tunnel,
       }
     }
   }
@@ -1018,13 +1638,13 @@ const probeNetwork = async () => {
   }
 
   let proxyHit = { at: 0, url: '' }
-  /** 代理地址：配置优先，没配置就探一遍常见端口（Clash 7890 / V2rayN 10809 …），60 秒内复用 */
+  /** 代理地址：配置与实际走通的路由优先，再读系统代理、扫描常见端口，60 秒内复用 */
   const resolveProxy = async () => {
     if (proxyHit.at && Date.now() - proxyHit.at < 60000) return proxyHit.url
     const cfg = readJson(join(pixiv, 'config.json'), {})
-    let url = String(cfg.proxyUrl || '').trim()
+    let url = String(cfg.proxyUrl || '').trim() || currentRoute() || detectProxy()
     if (!url) {
-      for (const p of [7890, 7891, 7897, 10809, 1080, 8080]) {
+      for (const p of [7890, 7891, 7892, 7897, 10809, 1080, 8080]) {
         if (await portOpen(p)) { url = 'http://127.0.0.1:' + p; break }
       }
     }
@@ -1178,7 +1798,7 @@ const illustMetaOf = async (id) => {
 const libraryById = (state) => {
   const m = new Map()
   try {
-    const lib = listLibraryCached(pixiv, state, { extraRoot: join(home, 'Download') })
+    const lib = listLibraryCached(pixiv, state, { extraRoot: dlRoot() })
     for (const w of lib.works || []) {
       const id = String(w.id || '').trim()
       if (!id || m.has(id)) continue
@@ -1249,7 +1869,7 @@ const fetchPixivAjax = async (path) => {
    * 口味画像样本：优先作品库里 9/10 分的作品，其次最近 3 张卡片的高分作品。
    * 数据越多越准；作品库评分是长期口味，最近卡片只做补充。
    */
-  const pickTasteSamples = (st, { max = 12 } = {}) => {
+  const pickTasteSamples = (st, { max = 25 } = {}) => {
     const out = []
     const seen = new Set()
     const push = (w, source, score) => {
@@ -1268,14 +1888,16 @@ const fetchPixivAjax = async (path) => {
     }
     let libWorks = []
     try {
-      const lib = listLibraryCached(pixiv, st, { extraRoot: join(home, 'Download') })
+      const lib = listLibraryCached(pixiv, st, { extraRoot: dlRoot() })
       libWorks = (lib?.works || []).filter((w) => w?.id && Number.isFinite(Number(w.userScore)))
     } catch { /* ignore */ }
     const byScore = (a, b) => Number(b.userScore) - Number(a.userScore) || String(b.addedAt || '').localeCompare(String(a.addedAt || ''))
-    // 留出作者代表作与最近卡片的额度，避免作品库高分样本把 12 个位置全占满。
+    const sampleTime = (w) => Date.parse(w?.ratedAt || w?.updatedAt || w?.addedAt || w?.createDate || '') || 0
+    const byRecent = (a, b) => sampleTime(b) - sampleTime(a) || byScore(a, b)
+    // 留出作者代表作与最近卡片的额度，画像主体取最近的高分作品，而不是远古最高分的固定清单。
     const libLimit = Math.max(4, max - 6)
     let libAdded = 0
-    for (const w of libWorks.filter((w) => Number(w.userScore) >= 9).sort(byScore)) {
+    for (const w of libWorks.filter((w) => Number(w.userScore) >= 9).sort(byRecent)) {
       if (out.length >= libLimit) break
       const before = out.length
       push(w, `作品库 · ${Number(w.userScore)} 分`, w.userScore)
@@ -1283,7 +1905,7 @@ const fetchPixivAjax = async (path) => {
     }
     // 9/10 分不够时，用 8 分以上补齐，但仍排在最近卡片之前
     if (out.length < libLimit) {
-      for (const w of libWorks.filter((w) => Number(w.userScore) >= 8 && Number(w.userScore) < 9).sort(byScore)) {
+      for (const w of libWorks.filter((w) => Number(w.userScore) >= 8 && Number(w.userScore) < 9).sort(byRecent)) {
         const before = out.length
         push(w, `作品库 · ${Number(w.userScore)} 分`, w.userScore)
         if (out.length > before) libAdded++
@@ -1539,7 +2161,7 @@ const fetchPixivAjax = async (path) => {
     }
     for (const u of following) add(u?.userName ? `作者:${u.userName}` : '', 3)
 
-    const favoriteTags = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 40).map(([name, count]) => ({ name, count }))
+    const favoriteTags = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 80).map(([name, count]) => ({ name, count }))
     const tagNames = favoriteTags.map((x) => x.name).filter((x) => !x.startsWith('作者:'))
     const now = Date.now()
     const stamp = new Date(now).toLocaleString('zh-CN', { hour12: false }).replaceAll('/', '-')
@@ -1549,7 +2171,7 @@ const fetchPixivAjax = async (path) => {
     let pack = { samples: [], libraryCount: 0, roundCount: 0, libraryWorks: [] }
     step('计算实时口味权重（评分 / 标签 / 作者）')
     try {
-      pack = pickTasteSamples(state, { max: 18 })
+      pack = pickTasteSamples(state, { max: 25 })
       taste = buildTaste({ home, pixiv, works: pack.libraryWorks || [], log })
     } catch (e) { log('实时口味计算失败（不影响读取）：' + String(e?.message ?? e).slice(0, 120)) }
     step(`口味权重就绪：参与评分 ${taste?.ratedCount || 0} 件；画像样本 作品库 ${pack.libraryCount} 张 + 卡片 ${pack.roundCount} 张`)
@@ -1615,7 +2237,7 @@ const fetchPixivAjax = async (path) => {
         ])].slice(0, 80)
         /* 走 loadVision() 而不是顶层静态 import：改完 lib/vision.mjs 只用 /reload-self 就能生效，不必重启 DSH */
     styleGot = await (await loadVision()).analyzeStyleProfile(ctx, {
-          home, works: styleWorks, favoriteTags: mergedTags, source: 'account-import', sampleLabel, maxSamples: 18, batch: 5, log,
+          home, works: styleWorks, favoriteTags: mergedTags, source: 'account-import', sampleLabel, maxSamples: 25, batch: 5, log,
         })
       }
     } catch (e) { log('账号画风分析失败（不影响读取）：' + String(e?.message ?? e).slice(0, 120)) }
@@ -1623,15 +2245,70 @@ const fetchPixivAjax = async (path) => {
     const styleError = styleGot.ok ? '' : String(styleGot?.error || '').slice(0, 200)
     step(styleGot.ok ? '画风结论已生成' : `画风分析没跑通（${styleError || '未知原因'}），沿用上次结论`)
 
+    /* 每轮都尽量把作者画风补到 6 位：批量分析一组只出 4 条、且只覆盖被抽到的作者，
+       所以对重点作者里「缺注记」的再单独评一次（主人 2026-12-11；最多补 4 位，别拖太久）。 */
+    let styleNotesAdded = 0
+    if (style && Array.isArray(style.authorNotes)) {
+      try {
+        const notes = style.authorNotes.slice()
+        const haveNote = new Set(notes.map((n) => String(n?.artist || '').trim()).filter(Boolean))
+        const libNow = listLibraryCached(pixiv, state, { extraRoot: dlRoot() })
+        const repByArtist = new Map()
+        for (const w of (libNow?.works || [])) {
+          const aid = String(w?.artistId || '')
+          const sc = Number(w?.userScore)
+          if (!aid || !Number.isFinite(sc)) continue
+          const cur = repByArtist.get(aid)
+          if (!cur || sc > Number(cur.userScore)) repByArtist.set(aid, w)
+        }
+        const room = Math.max(0, 6 - notes.length)
+        const fillList = room > 0
+          ? (taste?.authors || []).slice(0, 20)
+            .filter((a) => !haveNote.has(String(a?.name || '').trim()) && repByArtist.get(String(a.id)))
+            .slice(0, Math.min(room, 4))
+          : []
+        for (const a of fillList) {
+          try {
+            step(`补评作者画风：${String(a.name || '').slice(0, 20)}`)
+            const vm = await loadVision()
+            const r = await vm.rateAuthorStyle(ctx, { home, author: String(a.name || ''), work: repByArtist.get(String(a.id)), config: state.config, log })
+            if (r.ok && r.style) {
+              notes.push({ artist: String(a.name || '').trim(), style: r.style, dims: r.dims || null, spot: r.spot || '', at: Date.now(), source: 'fill' })
+              styleNotesAdded++
+            }
+          } catch (e) { log('补评作者画风失败：' + String(e?.message ?? e).slice(0, 120)) }
+        }
+        if (styleNotesAdded) {
+          style.authorNotes = notes.slice(0, 12)
+          state.config.tasteStyle = { ...(state.config.tasteStyle || {}), ...style, authorNotes: style.authorNotes }
+          /* 注记变了但 tasteStyleAt 没变：作者卡缓存（按 styleAt + v 命中）会把旧的几张卡交回去，
+             这里直接作废，下次打开设置页按新注记重算。 */
+          state.config.tasteAuthorCards = null
+        }
+      } catch (e) { log('补评作者画风整段失败：' + String(e?.message ?? e).slice(0, 120)) }
+    }
+
     const topWeight = (taste?.tagRows || []).slice(0, 80).map((x) => ({
       tag: x.tag, weight: x.weight, avg: x.avg, n: x.n, favorite: x.favorite, discovery: x.discovery,
     }))
     const tagStats = (taste?.tagRows || []).slice(0, 1200).map((x) => ({
       tag: x.tag, works: x.rawN, rated: x.n, avg: x.avg === 0 ? null : x.avg, weight: x.weight,
     }))
+    /* 主人 2026-12-11：预设命名与注记规范化 —— 名字 = 「XP 称号（XP）_评分次数(评分次数)_时间到分钟」，
+       类型取画风分析的 xpTitle（没有就用上一次画像里的），评分次数取参与计算的真实件数。 */
+    const xpLabel = String((style && style.xpTitle) || (cfg.tasteStyle && cfg.tasteStyle.xpTitle) || '').trim() || '未命名口味'
+    const ratedTotal = Number(taste?.ratedCount || 0)
+    const stampMin = (() => {
+      const d = new Date(now)
+      const z = (n) => String(n).padStart(2, '0')
+      // 主人 2026-12-11：时间只要 YYMMDDHHmm 十位数字，不要任何符号
+      return `${String(d.getFullYear()).slice(-2)}${z(d.getMonth() + 1)}${z(d.getDate())}${z(d.getHours())}${z(d.getMinutes())}`
+    })()
     const preset = {
       id: `account-${now.toString(36)}`,
-      name: `账号偏好 ${stamp}`,
+      name: `${xpLabel}（XP）_${ratedTotal}(评分次数)_${stampMin}`,
+      xpLabel,
+      ratedTotal,
       favoriteTags: tagNames,
       runKeywords: tagNames.slice(0, 20).join(' '),
       runBlacklist: String(cfg.runBlacklist || ''),
@@ -1647,7 +2324,7 @@ const fetchPixivAjax = async (path) => {
         formula: '推荐度 = 0.65×历史（30% 绝对分 + 70% 画师基线残差，让同角色的低质图不拖累标签，90天半衰、n/(n+3)收缩）+ 0.35×最近30件；低于6.5分按-1.4×偏差重罚；喜爱标签只给0.18基础热度；未喜爱且近3次均分≥7.5额外+0.15；手动微调（±0.5）叠加在上面',
       },
       tasteStyle: style || null,
-      tasteTags: (taste?.tagRows || []).filter((x) => Number(x.weight) > 0.05).slice(0, 40).map((x) => x.tag),
+      tasteTags: (taste?.tagRows || []).filter((x) => Number(x.weight) > 0.05).slice(0, 80).map((x) => x.tag),
       createdAt: new Date(now).toISOString(),
       source: 'account',
       works: works.length,
@@ -1658,7 +2335,7 @@ const fetchPixivAjax = async (path) => {
     state.config.activePreset = preset.id
     state.config.lastPresetSwitch = now
     state.config.prefAuto = { ...(cfg.prefAuto || {}), lastRead: now }
-    state.config.tasteTags = [...new Set([...tagNames, ...(preset.tasteTags || [])])].slice(0, 40)
+    state.config.tasteTags = [...new Set([...tagNames, ...(preset.tasteTags || [])])].slice(0, 80)
     state.config.tasteTagsAt = now
     if (style) state.config.tasteStyle = style
     state.config.tasteStyleAt = style ? now : (state.config.tasteStyleAt || 0)
@@ -1743,9 +2420,22 @@ const fetchPixivAjax = async (path) => {
       tasteSummary: style?.summary || '', tasteStyle: style || null, updatedAt: new Date(now).toISOString(),
     })
     writePersona(cfg, state)
+    /* 预设必须真的落盘：2116 那两行只改了内存里的 state，
+       之前没 save()，所以界面上的「个人预设」列表一直是旧的（2026-12-11 报障真因）。 */
+    try { save() } catch (e) { log('保存预设失败：' + String(e?.message ?? e).slice(0, 160)) }
+    /* 再出一份 PDF：不再拉起报告会话，改成文件（主人 2026-12-11） */
+    step('生成 PDF 报告（Edge 打印）')
+    let reportPdf = null
+    try {
+      reportPdf = await buildReportPdf(report, `口味画像报告 · ${stamp}`)
+      log(reportPdf.ok ? `PDF 报告已生成：${reportPdf.pdf}` : `PDF 报告生成失败：${reportPdf.error}`)
+    } catch (e) {
+      reportPdf = { ok: false, error: String(e?.message ?? e) }
+      log('PDF 报告生成异常：' + reportPdf.error)
+    }
     log(`读取账号偏好：${works.length} 收藏 / ${following.length} 关注 / ${tagNames.length} 标签 / 画像样本 ${pack.libraryCount}+${pack.roundCount}`)
     return ok({
-      ok: true, preset, favoriteTags, report: 'preference-report.md',
+      ok: true, preset, favoriteTags, report: 'preference-report.md', reportPdf,
       works: works.length, following: following.length,
       sampleCount: styleGot.ok ? (styleGot.style.sampleCount || 0) : 0,
       sampleText: `作品库 ${pack.libraryCount} 张 + 作者代表作 ${pack.authorCount || 0} 张 + 最近卡片 ${pack.roundCount} 张`,
@@ -1942,10 +2632,51 @@ const fetchPixivAjax = async (path) => {
   }
 
   /* 作品目录解析：先找 pixiv 的 all_works，再在画廊自己的 Download 里按目录名递归找（dirTemplate 可能多级）。 */
-  const galleryDownloadRoot = () => join(home, 'Download')
+  const galleryDownloadRoot = () => dlRoot() /* 跟设置里的下载根走；打开目录、lib-cover、按 id 找目录都靠它 */
+  /* 作品目录索引：以前每取一张封面都要把整个作品树走一遍（860 个目录），实测 37ms/张、
+     一页 12 张 223ms。这里一次性走一遍建成「目录名 → 路径」和「id → 路径」两张表，
+     20 秒内复用；新下载的作品最多晚 20 秒被看到，取不到时照旧回落原逻辑。 */
+  let workIdxAt = 0
+  let workIdxName = new Map()
+  let workIdxId = new Map()
+  const workIndex = () => {
+    if (Date.now() - workIdxAt < 20000 && (workIdxName.size || workIdxId.size)) {
+      return { byName: workIdxName, byId: workIdxId }
+    }
+    const byName = new Map()
+    const byId = new Map()
+    const roots = [allworkOf(pixiv), galleryDownloadRoot()].filter((r, i, arr) => r && arr.indexOf(r) === i)
+    for (const root of roots) {
+      if (!existsSync(root)) continue
+      const stack = [[root, 0]]
+      while (stack.length) {
+        const [cur, depth] = stack.pop()
+        let ents = []
+        try { ents = readdirSync(cur, { withFileTypes: true }) } catch { continue }
+        for (const e of ents) {
+          if (!e.isDirectory()) continue
+          const d = join(cur, e.name)
+          let hasImg = false
+          try { hasImg = readdirSync(d).some((f) => /\.(jpe?g|png|webp|gif)$/i.test(f)) } catch { hasImg = false }
+          if (hasImg) {
+            if (!byName.has(e.name)) byName.set(e.name, d)
+            const m = e.name.match(/_(\d{4,12})$/)
+            if (m && !byId.has(m[1])) byId.set(m[1], d)
+          }
+          if (depth < 5) stack.push([d, depth + 1])
+        }
+      }
+    }
+    workIdxName = byName
+    workIdxId = byId
+    workIdxAt = Date.now()
+    return { byName, byId }
+  }
   const findDirById = (id) => {
     const want = String(id || '').trim()
     if (!/^\d{4,12}$/.test(want)) return ''
+    const idx = workIndex()
+    if (idx.byId.has(want)) return idx.byId.get(want)
     const roots = [allworkOf(pixiv), galleryDownloadRoot()]
     for (const root of roots) {
       if (!existsSync(root)) continue
@@ -1960,7 +2691,7 @@ const fetchPixivAjax = async (path) => {
           if (e.name.endsWith('_' + want)) {
             try { if (readdirSync(d).some((f) => /\.(jpe?g|png|webp|gif)$/i.test(f))) return d } catch { /* ignore */ }
           }
-          if (depth < 3) stack.push([d, depth + 1])
+          if (depth < 5) stack.push([d, depth + 1])
         }
       }
     }
@@ -1973,20 +2704,29 @@ const fetchPixivAjax = async (path) => {
     if (!nm) return ''
     const a = join(allworkOf(pixiv), nm)
     if (existsSync(a)) return a
-    const root = galleryDownloadRoot()
-    if (!existsSync(root)) return ''
-    const stack = [[root, 0]]
-    while (stack.length) {
-      const [cur, depth] = stack.pop()
-      let ents = []
-      try { ents = readdirSync(cur, { withFileTypes: true }) } catch { continue }
-      for (const e of ents) {
-        if (!e.isDirectory()) continue
-        const d = join(cur, e.name)
-        if (e.name === nm) {
-          try { if (readdirSync(d).some((f) => /\.(jpe?g|png|webp|gif)$/i.test(f))) return d } catch { /* ignore */ }
+    /* 索引里通常就有（一次遍历换 20 秒内所有请求）；没有才走下面的整树兜底 */
+    try {
+      const hit = workIndex().byName.get(nm)
+      if (hit) return hit
+    } catch { /* ignore */ }
+    /* 两个根都要遍历：作品库扫描走 allworkOf（画廊家目录下的 Download），
+       而下载根可能改到了别的盘（config.downloadRoot）。只找后者会让「库里有、详情页没图」。 */
+    const roots = [allworkOf(pixiv), galleryDownloadRoot()].filter((r, i, arr) => r && arr.indexOf(r) === i)
+    for (const root of roots) {
+      if (!existsSync(root)) continue
+      const stack = [[root, 0]]
+      while (stack.length) {
+        const [cur, depth] = stack.pop()
+        let ents = []
+        try { ents = readdirSync(cur, { withFileTypes: true }) } catch { continue }
+        for (const e of ents) {
+          if (!e.isDirectory()) continue
+          const d = join(cur, e.name)
+          if (e.name === nm) {
+            try { if (readdirSync(d).some((f) => /\.(jpe?g|png|webp|gif)$/i.test(f))) return d } catch { /* ignore */ }
+          }
+          if (depth < 5) stack.push([d, depth + 1])
         }
-        if (depth < 3) stack.push([d, depth + 1])
       }
     }
     return ''
@@ -2024,6 +2764,7 @@ const readFastProg = () => {
   } catch { return null }
 }
 
+let dqHook = null   // makeApi 就绪后注入统一下载队列（供 col 0 的 queueQuickDownload 调用）
 const dlJobs = new Map()
 /* 自动下载失败记录：id -> { at, msg } —— 作品库卡片要能说出「为什么没下下来」 */
 const dlFail = new Map()
@@ -2048,6 +2789,259 @@ const netHint = (e, what = 'Pixiv') => {
     const now = Date.now()
     for (const [k, j] of dlJobs) if (now - j.at > 10 * 60 * 1000) dlJobs.delete(k)
   }
+
+  /* ── 自动下载统一队列（DQ）：打分达标 / 作品库兜底 / 跑轮 / 手动扫描 全进这里 ──
+     网络不通整队挂起（stoppedBy='net'），等用户点「重试下载」再续。 */
+  const DQ = {
+    items: [], running: false, paused: false, stoppedBy: '',
+    finishedAt: 0, done: 0, total: 0, cur: '', seen: new Map(),
+  }
+  const PF = { running: false, round: '', thumbTotal: 0, thumbDone: 0 }
+  const dqKey = (it) => String(it.id) + '|' + String(it.kind)
+  function dqEnqueue(list) {
+    let added = 0
+    const now = Date.now()
+    for (const [k, at] of DQ.seen) if (now - at > 10 * 60 * 1000) DQ.seen.delete(k)
+    for (const raw of (Array.isArray(list) ? list : [])) {
+      if (!raw || !raw.id) continue
+      const it = {
+        id: String(raw.id), kind: raw.kind === 'thumb' ? 'thumb' : 'original',
+        round: String(raw.round || ''), roundAt: String(raw.roundAt || ''), state: '',
+      }
+      const k = dqKey(it)
+      if (DQ.seen.has(k)) continue
+      DQ.seen.set(k, now)
+      DQ.items.push(it)
+      added += 1
+    }
+    if (added) { DQ.stoppedBy = ''; DQ.finishedAt = 0 }
+    DQ.total = Math.max(DQ.total, DQ.items.length)
+    return added
+  }
+  function dqSnapshot() {
+    return {
+      running: DQ.running, paused: DQ.paused, stoppedBy: DQ.stoppedBy,
+      queue: DQ.items.length, done: DQ.done, total: DQ.total,
+      cur: DQ.cur, finishedAt: DQ.finishedAt,
+    }
+  }
+  async function dqDownloadOne(item) {
+    const wid = String(item.id).replace(/\D/g, '') || String(item.id)
+    if (item.kind === 'thumb') {
+      const tdir = join(roundDirOf(item.round || QUICK_ROUND).dir, 'thumbs')
+      try { mkdirSync(tdir, { recursive: true }) } catch { /* ignore */ }
+      const has = ['.jpg', '.jpeg', '.png', '.webp'].some((ext) => existsSync(join(tdir, wid + ext)))
+      if (has) return { ok: true, skip: true }
+      try {
+        const buf = await thumbImage(home, wid)
+        if (buf && buf.length) writeFileSync(join(tdir, wid + '.jpg'), Buffer.from(buf))
+        return { ok: true }
+      } catch (e) {
+        const msg = String(e?.message ?? e)
+        return { ok: false, net: isNetErr(msg), msg: msg.slice(0, 140) }
+      }
+    }
+    const job = dlJob(wid)
+    job.state = 'run'; job.done = 0; job.total = 1; job.at = Date.now()
+    try {
+      const st2 = load()
+      const r = await downloadWork(home, { id: wid, round: item.round || QUICK_ROUND }, {
+        root: guessRoot(home, st2.config.downloadRoot),
+        dirTemplate: String(st2.config.dirTemplate),
+        fileTemplate: String(st2.config.fileNameTemplate),
+        maxPages: st2.config.maxPages,
+        onProgress: ({ done, total }) => { job.done = done; job.total = Math.max(1, total); job.at = Date.now() },
+      })
+      job.state = 'done'; job.done = job.total; job.at = Date.now()
+      dlFail.delete(wid)
+      const st3 = load()
+      const name = String(r.dir || '').split(/[\\/]/).pop()
+      st3.libraryAdded = st3.libraryAdded || {}
+      st3.libraryAdded[name] = { at: item.roundAt || new Date().toISOString(), round: item.round || QUICK_ROUND, id: wid }
+      markCollected(st3, [wid], { round: item.round || '' })
+      absorbQuickWork(st3, wid, name)
+      save()
+      try { resetLibAll() } catch { /* ignore */ }
+      try { markCandidateSaved(item.round || QUICK_ROUND, wid) } catch { /* ignore */ }
+      log('自动下载完成：' + name + '（' + r.pages + ' 页）')
+      return { ok: true, name }
+    } catch (e) {
+      const msg = String(e?.message ?? e).slice(0, 140)
+      job.state = 'fail'; job.error = msg; job.at = Date.now()
+      dlFail.set(wid, { at: Date.now(), msg })
+      log('自动下载失败（' + wid + '）：' + msg)
+      return { ok: false, net: isNetErr(msg), msg }
+    }
+  }
+  async function dqRun() {
+    if (DQ.running || DQ.paused) return
+    DQ.running = true; DQ.finishedAt = 0
+    try {
+      const runPool = async (arr, n) => {
+        let cursor = 0
+        await Promise.all(Array.from({ length: Math.min(n, arr.length) }, async () => {
+          while (cursor < arr.length) {
+            if (DQ.paused || DQ.stoppedBy === 'net') return
+            const it = arr[cursor++]
+            it.state = 'run'
+            DQ.cur = String(it.id) + (it.roundAt ? '（卡片 ' + it.roundAt.slice(0, 10) + '）' : '')
+            const r = await dqDownloadOne(it)
+            it.state = r.ok ? 'done' : 'fail'
+            DQ.done += 1
+            if (r && r.net) {
+              DQ.stoppedBy = 'net'
+              dlNetFail.at = Date.now(); dlNetFail.msg = r.msg || '网络不通'
+              return
+            }
+          }
+        }))
+      }
+      while (!DQ.paused && DQ.stoppedBy !== 'net') {
+        const originals = DQ.items.filter((x) => x.kind === 'original' && !x.state)
+        const thumbs = DQ.items.filter((x) => x.kind === 'thumb' && !x.state)
+        if (!originals.length && !thumbs.length) break
+        DQ.total = Math.max(DQ.total, DQ.done + originals.length + thumbs.length)
+        await runPool(originals, 3)
+        if (DQ.stoppedBy === 'net' || DQ.paused) break
+        await runPool(thumbs, 4)
+      }
+    } finally {
+      // done 的移出；fail 的留下（供「重试下载」重来）；网络中断未取的保持 state=''
+      DQ.items = DQ.items.filter((x) => x.state === '' || x.state === 'fail')
+      DQ.running = false; DQ.cur = ''; DQ.finishedAt = Date.now()
+    }
+  }
+  function dqRetry() {
+    DQ.stoppedBy = ''
+    dlNetFail.at = 0; dlNetFail.msg = ''
+    for (const it of DQ.items) it.state = ''
+    void dqRun()
+    return true
+  }
+  /* ── 「卡片评完才触发自动下载」账本 ──
+     主人 2026-12-06 定：卡片里每打一件分不再立刻下载，全部评完（或删除）后回到主界面，
+     倒数 15 秒（前端计时），到点服务端才把名单里仍达标的作品交给下载队列。
+     账本落 gallery.json，所以中途退出/断网后下次进来能接着倒数。 */
+  const CARD_DL_DELAY_MS = 15000
+  const cardDlOf = (st) => (st.cardDl && typeof st.cardDl === 'object' ? st.cardDl : {})
+  const cardDlSet = (st, round, v) => {
+    st.cardDl = st.cardDl && typeof st.cardDl === 'object' ? st.cardDl : {}
+    if (v === null) delete st.cardDl[round]
+    else st.cardDl[round] = v
+  }
+  /* 这张卡现在还有几件没评、也没删 */
+  function cardUnratedLeft(st, round) {
+    try {
+      const rd = loadRound(pixiv, round)
+      const items = (Array.isArray(rd.items) ? rd.items : []).filter((x) => x && x.id && x.status !== 'dropped')
+      let left = 0
+      for (const it of items) {
+        const sc = workScoreOf(st, round, String(it.id))
+        if (sc === null) left += 1
+      }
+      return left
+    } catch { return 0 }
+  }
+  const workScoreOf = (st, round, id) => {
+    const raw = st?.works?.[round]?.[String(id)]?.score
+    if (raw === null || raw === undefined || raw === '') return null
+    const n = Number(raw)
+    return Number.isFinite(n) ? n : null
+  }
+  /* 名单里「当前仍达标且还没下」的作品 */
+  function cardDlEligible(st, round) {
+    const min = Number(st.config?.autoDownloadMinScore ?? 9)
+    const ent = cardDlOf(st)[round]
+    if (!ent || !Array.isArray(ent.ids)) return []
+    const out = []
+    for (const id of ent.ids) {
+      const sc = workScoreOf(st, round, String(id))
+      if (sc === null || sc < min) continue
+      if (isDownloaded(String(id))) continue
+      out.push(String(id))
+    }
+    return out
+  }
+  /* 统计：这张卡触发时会有几件真的开始下载 */
+  function cardDlSummary(st) {
+    const out = {}
+    for (const [round, ent] of Object.entries(cardDlOf(st))) {
+      const ids = cardDlEligible(st, round)
+      out[round] = {
+        ids,
+        count: ids.length,
+        fireAt: Number(ent?.fireAt || 0),
+        armed: Boolean(ent?.armed),
+        armedAt: Number(ent?.armedAt || 0),
+      }
+    }
+    return out
+  }
+
+  function dqScan() {
+    const st = load()
+    const min = Number(st.config.autoDownloadMinScore ?? 9)
+    const addedIds = new Set(Object.values(st.libraryAdded || {}).map((v) => String(v?.id || '')).filter(Boolean))
+    const held = new Set()
+    for (const ent of Object.values(cardDlOf(st))) for (const id of (ent?.ids || [])) held.add(String(id))
+    const batch = []
+    try {
+      const lib = listLibraryCached(pixiv, st, { extraRoot: dlRoot(), force: true })
+      for (const w of (Array.isArray(lib.works) ? lib.works : [])) {
+        if (!w || !w.id || w.downloaded) continue
+        const sc = Number(w.userScore)
+        if (st.config.autoDownload === false || !Number.isFinite(sc) || sc < min || addedIds.has(String(w.id))) continue
+        if (held.has(String(w.id))) continue
+        batch.push({ id: String(w.id), kind: 'original', round: String(w.round || ''), roundAt: w.addedAt || w.round || '' })
+      }
+    } catch { /* ignore */ }
+    try {
+      for (const r of listRounds(pixiv, st)) {
+        const rd = loadRound(pixiv, r.round)
+        const tdir = join(roundDirOf(r.round).dir, 'thumbs')
+        for (const it of (Array.isArray(rd.items) ? rd.items : [])) {
+          if (!it || !it.id || it.status === 'dropped') continue
+          if (['.jpg', '.jpeg', '.png', '.webp'].some((ext) => existsSync(join(tdir, String(it.id) + ext)))) continue
+          batch.push({ id: String(it.id), kind: 'thumb', round: String(r.round), roundAt: it.addedAt || '' })
+        }
+      }
+    } catch { /* ignore */ }
+    const n = dqEnqueue(batch)
+    void dqRun()
+    return n
+  }
+  let _pendingMemo = { at: 0, data: null }
+  function pendingStat(force) {
+    const now = Date.now()
+    if (!force && _pendingMemo.data && now - _pendingMemo.at < 4000) return _pendingMemo.data
+    let orig = 0, thumb = 0
+    try {
+      const st = load()
+      const min = Number(st.config.autoDownloadMinScore ?? 9)
+      const addedIds = new Set(Object.values(st.libraryAdded || {}).map((v) => String(v?.id || '')).filter(Boolean))
+      let lib = { works: [] }
+      try { lib = listLibraryCached(pixiv, st, { extraRoot: dlRoot() }) } catch { /* ignore */ }
+      for (const w of (Array.isArray(lib.works) ? lib.works : [])) {
+        if (!w || w.downloaded) continue
+        const sc = Number(w.userScore)
+        if (st.config.autoDownload !== false && Number.isFinite(sc) && sc >= min && !addedIds.has(String(w.id))) orig += 1
+      }
+      try {
+        for (const r of listRounds(pixiv, st)) {
+          const rd = loadRound(pixiv, r.round)
+          const tdir = join(roundDirOf(r.round).dir, 'thumbs')
+          for (const it of (Array.isArray(rd.items) ? rd.items : [])) {
+            if (!it || !it.id || it.status === 'dropped') continue
+            if (!['.jpg', '.jpeg', '.png', '.webp'].some((ext) => existsSync(join(tdir, String(it.id) + ext)))) thumb += 1
+          }
+        }
+      } catch { /* ignore */ }
+    } catch { /* ignore */ }
+    const data = { orig, thumb, total: orig + thumb }
+    _pendingMemo = { at: now, data }
+    return data
+  }
+  dqHook = { enqueue: dqEnqueue, run: dqRun, scan: dqScan, retry: dqRetry, snapshot: dqSnapshot, pending: pendingStat }
 
   /* 画廊检索「收进来」的进度账本：前端带一个 jobId 过来，这边边做边写，
      前端同时轮询 /work/collect-progress 取回去画百分比（缩略图 → 作品库 → 卡片） */
@@ -2402,81 +3396,48 @@ const markUgoira = (r) => {
     return { state: 'will', text: `已达标（${sc} ≥ ${min}），下次打开作品库或保存一轮时自动补下` }
   }
 
-  // 自动下载兜底：每次打开作品库时，把「已达标但还没下载」的作品补下载几件（后台跑，不阻塞接口）
+  // 自动下载兜底：每次打开作品库时，把「已达标但还没下载」的作品交给统一下载队列
   function queueAutoDownload(state, list) {
     try {
       if (!state?.config?.autoDownload) return 0
       if (reloadCtl?.reloading) return 0
-      if (dlNetFail.at && Date.now() - dlNetFail.at < 10 * 60 * 1000) return 0
+      if (DQ.stoppedBy === 'net') return 0
       const min = Number(state.config.autoDownloadMinScore ?? 9)
       const all = Array.isArray(list?.works) ? list.works : []
-      // libraryAdded 已经记着这件作品（按 id），即使目录扫描还没反映出来，也不能再下一次。
       const addedIds = new Set(Object.values(state.libraryAdded || {}).map((v) => String(v?.id || '')).filter(Boolean))
+      /* 正在倒数 / 刚评完还没触发的卡片：名单里的作品不参与兜底，避免抢先下 */
+      const held = new Set()
+      for (const ent of Object.values(cardDlOf(state))) for (const id of (ent?.ids || [])) held.add(String(id))
       const todo = all.filter((w) => w && w.id && !w.downloaded && w.userScore !== null && w.userScore !== undefined && Number(w.userScore) >= min)
-        .filter((w) => !addedIds.has(String(w.id)))
+        .filter((w) => !addedIds.has(String(w.id)) && !held.has(String(w.id)))
         .filter((w) => {
           const j = dlJobs.get(String(w.id))
           return !j || j.state === 'fail'
         })
-        .slice(0, 12)
       if (!todo.length) return 0
-      setTimeout(() => {
-        const st = load()
-        const root = guessRoot(home, st.config.downloadRoot)
-        const dirTmpl = String(st.config.dirTemplate)
-        const fileTmpl = String(st.config.fileNameTemplate)
-        let netBroken = false
-        let skipped = 0
-        mapPool(todo, 3, async (w) => {
-          if (netBroken) { skipped += 1; return }
-          const job = dlJob(w.id)
-          job.state = 'run'; job.done = 0; job.total = Math.max(1, Number(w.pageCount || w.pages) || 1); job.at = Date.now()
-          try {
-            const r = await downloadWork(home, { ...w, round: w.round || '' }, {
-              root, dirTemplate: dirTmpl, fileTemplate: fileTmpl, maxPages: st.config.maxPages,
-              onProgress: ({ done, total }) => { job.done = done; job.total = Math.max(1, total); job.at = Date.now() },
-            })
-            job.state = 'done'; job.done = job.total; job.at = Date.now()
-            st.libraryAdded[r.dir.split(/[\\/]/).pop()] = { at: new Date().toISOString(), round: w.round || '', id: String(w.id) }
-            markCollected(st, [String(w.id)], {})
-            log(`自动下载补上：${w.name || w.id}`)
-          } catch (e) {
-            job.state = 'fail'; job.error = String(e?.message ?? e).slice(0, 120); job.at = Date.now()
-            if (isNetErr(e?.message ?? e)) {
-              if (!netBroken) log(`自动下载中断（网络不通）：${e?.message ?? e}；剩余作品本次全部跳过`)
-              netBroken = true
-              dlNetFail.at = Date.now(); dlNetFail.msg = String(e?.message ?? e).slice(0, 160)
-            } else {
-              log(`自动下载失败（${w.id}）：${e?.message ?? e}`)
-            }
-          }
-        }).then(() => { if (netBroken) dlNetFail.skipped = skipped; save() }).catch(() => {})
-      }, 30)
-      return todo.length
+      const batch = todo.map((w) => ({
+        id: String(w.id), kind: 'original', round: String(w.round || ''),
+        roundAt: w.addedAt || w.round || '',
+      }))
+      const n = dqEnqueue(batch)
+      void dqRun()
+      return n
     } catch (e) {
-      log(`自动下载队列异常：${e?.message ?? e}`)
+      log('自动下载队列异常：' + (e?.message ?? e))
       return 0
     }
   }
-  // 评分达标自动下载：走画廊自己的下载器（按总页数全页补全），并立刻把新卡片标成 saved
+  // 评分达标自动下载：交统一队列（原图），带卡片生产日期
   async function autoDownloadRoundWork(round, id) {
-    const st = load()
-    const { item } = findItem(round, id)
-    if (!item) throw new Error('这一轮里没有这个作品')
-    const root = guessRoot(home, st.config.downloadRoot)
-    const r = await downloadWork(home, { ...item, round }, {
-      root,
-      dirTemplate: String(st.config.dirTemplate),
-      fileTemplate: String(st.config.fileNameTemplate),
-      maxPages: st.config.maxPages,
-    })
-    const st2 = load()
-    st2.libraryAdded[r.dir.split(/[\\/]/).pop()] = { at: new Date().toISOString(), round, id: String(id) }
-    markCollected(st2, [String(id)], { round })
-    save()
-    markCandidateSaved(round, String(id))
-    log(`评分自动下载完成：${item.title || id}（${r.pages} 页 / ${(r.bytes / 1048576).toFixed(1)}MB）`)
-    return r
+    try {
+      const rd = loadRound(pixiv, round)
+      const it = (Array.isArray(rd.items) ? rd.items : []).find((x) => String(x.id) === String(id))
+      const n = dqEnqueue([{ id: String(id), kind: 'original', round: String(round), roundAt: it?.addedAt || String(round) }])
+      void dqRun()
+      return { queued: n > 0 }
+    } catch (e) {
+      return { queued: false, error: String(e?.message ?? e) }
+    }
   }
 
   const credPath = () => join(pixiv, 'credential.json')
@@ -2701,7 +3662,7 @@ const PACK_TTL_MS = 3600 * 1000
   }
 
   async function saveAnimIntoWork(pixivHome, id) {
-    const lib = markUgoira(listLibraryCached(pixivHome, load(), { extraRoot: join(home, 'Download') }))
+    const lib = markUgoira(listLibraryCached(pixivHome, load(), { extraRoot: dlRoot() }))
     const w = (lib.works || []).find((x) => String(x.id) === String(id) && x.ugoira && x.dir)
     if (!w) return { ok: false, reason: '作品库里没有这件动图' }
     const target = animTargetOf(w.dir)
@@ -2720,7 +3681,7 @@ const PACK_TTL_MS = 3600 * 1000
     animBackfillBusy = true
     const res = { ok: true, done: 0, failed: 0, remaining: 0 }
     try {
-      const lib = markUgoira(listLibraryCached(pixivHome, load(), { extraRoot: join(home, 'Download') }))
+      const lib = markUgoira(listLibraryCached(pixivHome, load(), { extraRoot: dlRoot() }))
       const todo = (lib.works || []).filter((w) => w.ugoira && w.id && w.dir &&
         !(w.files || []).some((n) => /_anim\.webp$/i.test(typeof n === 'string' ? n : (n?.name || ''))))
       res.remaining = todo.length
@@ -2768,36 +3729,14 @@ function absorbQuickWork(st, wid, name) {
 function queueQuickDownload(id) {
   const wid = String(id || '').replace(/\D/g, '')
   if (!wid) return false
-  setTimeout(async () => {
-    const job = dlJob(wid)
-    job.state = 'run'; job.done = 0; job.total = 1; job.at = Date.now()
-    try {
-      const st2 = load()
-      const r = await downloadWork(home, { id: wid, round: QUICK_ROUND }, {
-        root: guessRoot(home, st2.config.downloadRoot),
-        dirTemplate: String(st2.config.dirTemplate),
-        fileTemplate: String(st2.config.fileNameTemplate),
-        maxPages: st2.config.maxPages,
-        onProgress: ({ done, total }) => { job.done = done; job.total = Math.max(1, total); job.at = Date.now() },
-      })
-      job.state = 'done'; job.done = job.total; job.at = Date.now()
-      dlFail.delete(wid)
-      const st3 = load()
-      const name = String(r.dir || '').split(/[\\/]/).pop()
-      st3.libraryAdded = st3.libraryAdded || {}
-      st3.libraryAdded[name] = { at: new Date().toISOString(), round: QUICK_ROUND, id: wid }
-      markCollected(st3, [wid], { round: QUICK_ROUND })
-      absorbQuickWork(st3, wid, name)
-      save()
-      try { resetLibAll() } catch { /* ignore */ }
-      log('画廊检索自动下载完成：' + name + '（' + r.pages + ' 页）')
-    } catch (e) {
-      const msg = String(e?.message ?? e).slice(0, 140)
-      job.state = 'fail'; job.error = msg; job.at = Date.now()
-      dlFail.set(wid, { at: Date.now(), msg })
-      log('画廊检索自动下载失败（' + wid + '）：' + msg)
+  try {
+    const st = load()
+    const qw = (st.quickWorks || {})[wid]
+    if (dqHook) {
+      dqHook.enqueue([{ id: wid, kind: 'original', round: QUICK_ROUND, roundAt: qw?.addedAt || '' }])
+      dqHook.run()
     }
-  }, 10)
+  } catch { /* ignore */ }
   return true
 }
 
@@ -2820,6 +3759,7 @@ function maybeQueueQuickDownload(id, score) {
     prefetchBusy.add(key)
     setTimeout(async () => {
       let done = 0
+      PF.running = true; PF.round = String(round); PF.thumbTotal = list.length; PF.thumbDone = 0
       try {
         const tdir = join(roundDirOf(round).dir, 'thumbs')
         try { mkdirSync(tdir, { recursive: true }) } catch { /* ignore */ }
@@ -2837,6 +3777,7 @@ function maybeQueueQuickDownload(id, score) {
               }
             } catch { /* 取不到就留给前端重试 */ }
             done += 1
+            PF.thumbDone = done
           }
         }
         await Promise.all(Array.from({ length: 8 }, thumbWorker))
@@ -2856,9 +3797,52 @@ function maybeQueueQuickDownload(id, score) {
       } catch (e) {
         log(`卡片 ${round} 媒体预热失败：${e?.message ?? e}`)
       } finally {
+        PF.running = false
         prefetchBusy.delete(key)
       }
     }, 40)
+  }
+
+  /* ── 满分 10.0 的四季贴图（主人 2026-12-09） ──
+     内置 assets/fullmark-{spring,summer,autumn,winter}.jpg；
+     用户自定义存在 <home>/fullmarks/all.<ext> 或 <season>.<ext>；
+     all 有图时优先，否则按季节取自定义，再否则取内置。 */
+  const FM_SEASONS = ['spring', 'summer', 'autumn', 'winter']
+  const fmDir = () => join(home, 'fullmarks')
+  const fmFind = (key) => {
+    try {
+      for (const ext of ['png', 'jpg', 'jpeg', 'webp']) {
+        const f = join(fmDir(), key + '.' + ext)
+        if (existsSync(f)) return f
+      }
+    } catch { /* ignore */ }
+    return ''
+  }
+  const fmSeason = (q) => {
+    const v = String((q && typeof q.get === 'function' ? q.get('season') : '') || '').toLowerCase()
+    return FM_SEASONS.includes(v) ? v : ''
+  }
+  const FM_BUILTIN = (season) => join(PLUGIN_DIR, 'assets', 'fullmark-' + season + '.jpg')
+  /* 「全年」这一格的默认图：主人换成了 10.0 + 鲸鱼娘那张（2026-12-11），
+     文件不固定扩展名，按 webp → png → jpg 找第一个存在的。 */
+  const FM_BUILTIN_ALL = () => {
+    for (const f of ['fullmark-all.webp', 'fullmark-all.png', 'fullmark-all.jpg']) {
+      const p = join(PLUGIN_DIR, 'assets', f)
+      if (existsSync(p)) return p
+    }
+    return ''
+  }
+  /* 按四立把某个时刻换算成季节（与前端 seasonOfNow 同一套口径） */
+  const FM_SEASON_ORDER = ['spring', 'summer', 'autumn', 'winter']
+  const seasonOfDate = (v) => {
+    let d = null
+    try { d = v ? new Date(v) : new Date() } catch { d = new Date() }
+    if (!d || Number.isNaN(d.getTime())) d = new Date()
+    const key = (d.getMonth() + 1) * 100 + d.getDate()
+    if (key >= 204 && key < 505) return 'spring'
+    if (key >= 505 && key < 807) return 'summer'
+    if (key >= 807 && key < 1107) return 'autumn'
+    return 'winter'
   }
 
   const routes = {
@@ -3522,8 +4506,17 @@ function maybeQueueQuickDownload(id, score) {
           }
         })()
         const stateForSweep = load()
-        try { sweepLowScoreTrash(stateForSweep) } catch (e) { log('低分回收失败：' + (e?.message ?? e)) }
-        const st = summary(pixiv, stateForSweep)
+        if (Date.now() - LAST_SWEEP_AT > 60_000) {
+          LAST_SWEEP_AT = Date.now()
+          try { sweepLowScoreTrash(stateForSweep) } catch (e) { log('低分回收失败：' + (e?.message ?? e)) }
+        }
+        const nowMs = Date.now()
+        let st = STATUS_MEMO
+        if (!st || nowMs - STATUS_MEMO_AT > 2_000) {
+          st = summary(pixiv, stateForSweep)
+          STATUS_MEMO = st
+          STATUS_MEMO_AT = nowMs
+        }
         return ok({
           ...st,
           bootId: BOOT_ID,
@@ -3694,6 +4687,12 @@ function maybeQueueQuickDownload(id, score) {
         }
         /* 优化算法提升：BM25 排序与本地小模型润色，都是可选开关 */
         if (typeof body.tagBumpNew === 'boolean') state.config.tagBumpNew = body.tagBumpNew
+        if (typeof body.coverStack === 'boolean') state.config.coverStack = body.coverStack
+        if (typeof body.fullmarkCycle === 'boolean') state.config.fullmarkCycle = body.fullmarkCycle
+        /* 卡片按「评完那一刻的季节」定格：默认开，可关（关掉就跟着当前季节变） */
+        if (typeof body.fullmarkLock === 'boolean') state.config.fullmarkLock = body.fullmarkLock
+        /* 恢复旧版显示方式：默认关；开了就不贴四季图，满分也走普通文字打分 */
+        if (typeof body.fullmarkOff === 'boolean') state.config.fullmarkOff = body.fullmarkOff
         if (typeof body.libAnimFx === 'boolean') state.config.libAnimFx = body.libAnimFx
         if (typeof body.libBacklight === 'boolean') state.config.libBacklight = body.libBacklight
         if (body.libAnimCount !== undefined) state.config.libAnimCount = Math.max(0, Math.min(12, bodyInt(body.libAnimCount, 3)))
@@ -3703,6 +4702,8 @@ function maybeQueueQuickDownload(id, score) {
         if (body.localAiEndpoint !== undefined) state.config.localAiEndpoint = String(body.localAiEndpoint || '').trim().slice(0, 300)
         if (body.localAiModel !== undefined) state.config.localAiModel = String(body.localAiModel || '').trim().slice(0, 120)
           if (body.tagWallSize !== undefined) state.config.tagWallSize = Math.max(10, Math.min(200, Math.floor(Number(body.tagWallSize) || 50)))
+        /* 壁纸轮软收藏门槛（左侧壁纸卡里可调）：0 = 不设门槛，只按排序自然排序 */
+        if (body.wallSoftBm !== undefined) state.config.wallSoftBm = __presetsMod.mod.saveWallSoftBm(body.wallSoftBm)
           if (Array.isArray(body.targetTags)) state.config.targetTags = body.targetTags.map((x) => String(x || '').trim()).filter(Boolean).filter((x) => !isSpecialTagName(x)).slice(0, 50)
         if (body.targetTagMode !== undefined) state.config.targetTagMode = String(body.targetTagMode).toLowerCase() === 'or' ? 'or' : 'and'
           if (Array.isArray(body.manualTags)) state.config.manualTags = body.manualTags.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 200)
@@ -3720,6 +4721,7 @@ function maybeQueueQuickDownload(id, score) {
             }
           }
           if (body.blacklistTags !== undefined) state.config.blacklistTags = String(body.blacklistTags || '').slice(0, 2000)
+          if (body.blockAiGen !== undefined) state.config.blockAiGen = body.blockAiGen === true
           /* 视觉后端：留空 = 自动（自定义端点 → 本机网关 → 宿主模型）；填了就优先走这个 OpenAI 兼容端点，跨机器最稳 */
           if (body.visionBaseUrl !== undefined) state.config.visionBaseUrl = String(body.visionBaseUrl || '').trim().slice(0, 300)
           if (body.visionApiKey !== undefined) state.config.visionApiKey = String(body.visionApiKey || '').trim().slice(0, 300)
@@ -3833,9 +4835,35 @@ function maybeQueueQuickDownload(id, score) {
         if (typeof body.autoFollowedTags === 'boolean') state.config.autoFollowedTags = body.autoFollowedTags
         if (body.trashDays !== undefined) state.config.trashDays = Math.max(1, Math.min(3650, bodyInt(body.trashDays, 2) || 2))
         if (body.trashKeep !== undefined) state.config.trashKeep = Math.max(1, Math.min(500, bodyInt(body.trashKeep, 50) || 50))
+        /* 引导/每日提示的「已确认」记在服务端：DSH 每次启动端口都变，origin 一变 localStorage 就空，
+           这两个 gate 会天天弹，跑一轮就变成「每次都要点两次」（主人 2026-12-12 反馈）。 */
+        if (typeof body.dlIntroDone === 'boolean') state.config.dlIntroDone = body.dlIntroDone
+        if (body.r18GateDay !== undefined) state.config.r18GateDay = String(body.r18GateDay || '').slice(0, 16)
         if (body.downloadRoot !== undefined) {
           const v = String(body.downloadRoot || '').trim()
+          const beforeRoot = String(state.config.downloadRoot || '').trim()
           state.config.downloadRoot = v ? resolve(v) : ''
+          /* 改下载地址 = 把旧目录里的作品搬过去。
+             只在客户端明确确认时（downloadRootConfirmed）才搬，避免输入路径途中的自动保存误触发；
+             没确认就先记成待搬（migratePending），设置页据此显示「点一下把旧作品搬过去」。 */
+          const oldRoot = guessRoot(home, beforeRoot)
+          const newRoot = guessRoot(home, state.config.downloadRoot)
+          const changedRoot = beforeRoot !== String(state.config.downloadRoot || '').trim()
+          /* 换了下载根：作品库要立刻按新目录重扫，别等重启 DSH。
+             缓存 key 里带 downloadRoot，重置后下一次 /library 就会读新位置。 */
+          if (changedRoot) {
+            try { resetLibraryCache() } catch { /* ignore */ }
+            try { resetLibAll() } catch { /* ignore */ }
+            log('下载目录变了：作品库缓存已重置，下一次读取会按新目录扫描')
+          }
+          const parentOk = (() => { try { return existsSync(newRoot) || existsSync(dirname(newRoot)) } catch { return false } })()
+          /* 改地址永远只记「待搬」：搬家必须由 /migrate/start 显式发起（前端两次确认后才调）。
+             主人 2026-12-06：自动保存不能绕过确认直接搬。 */
+          if (changedRoot && parentOk && oldRoot.toLowerCase() !== newRoot.toLowerCase() && migHasWorks(oldRoot)) {
+            MIG_PENDING = { from: oldRoot, to: newRoot, at: new Date().toISOString() }
+            try { writeFileSync(join(home, 'migrate-pending.json'), JSON.stringify(MIG_PENDING), 'utf8') } catch { /* ignore */ }
+            log('下载地址改成 ' + newRoot + '，等你确认再搬旧作品')
+          }
         }
         if (body.genDropDir !== undefined) {
           const v = String(body.genDropDir || '').trim()
@@ -3915,7 +4943,18 @@ function maybeQueueQuickDownload(id, score) {
             tasteStyle: p?.tasteStyle && typeof p.tasteStyle === 'object' ? p.tasteStyle : null,
             tasteTags: Array.isArray(p?.tasteTags) ? p.tasteTags.map((x) => String(x).slice(0, 40)).slice(0, 40) : [],
             createdAt: String(p?.createdAt || new Date().toISOString()),
+            source: String(p?.source || ''),
+            works: Number(p?.works) || 0,
+            following: Number(p?.following) || 0,
           })).slice(0, 50)
+          /* 前端是整包回写：它手里那份可能还是分析之前抓的旧列表，一次自动保存就能把刚生成的
+             账号预设冲掉（2026-12-11 第二次报障的真因）。24 小时内由账号分析生成的预设，
+             前端没带上来就补回去；更旧的照删不误，删除操作仍然生效。 */
+          const curPresets = Array.isArray(state.config.presets) ? state.config.presets : []
+          const seenPreset = new Set(nextPresets.map((p) => p.id))
+          const keepPresets = curPresets.filter((p) => p && !seenPreset.has(p.id) && p.source === 'account'
+            && (Date.now() - (Date.parse(p.createdAt) || 0)) < 24 * 3600 * 1000)
+          state.config.presets = [...nextPresets, ...keepPresets].slice(-50)
         }
         if (body.tasteStyle && typeof body.tasteStyle === 'object') {
           // 前端会把读到的整块画像回传（含历史脏数据）—— 这里过一遍体检，坏结论不落盘
@@ -3984,6 +5023,66 @@ function maybeQueueQuickDownload(id, score) {
         const p = join(home, 'preference-report.md')
         if (!existsSync(p)) return bad(404, '还没有偏好报告')
         return { status: 200, body: Buffer.from(readText(p), 'utf8'), type: 'text/markdown; charset=utf-8', cache: 'no-store' }
+      },
+    },
+
+    /* 最新一份 PDF 报告 */
+    '/preferences/report/info': {
+      methods: ['GET'],
+      handler: () => ok({ report: latestReport() }),
+    },
+
+    /* 历史报告列表（「查看个人偏好报告」弹窗用） */
+    '/preferences/reports': {
+      methods: ['GET'],
+      handler: () => ok({ reports: listReports(), dir: REPORTS_DIR }),
+    },
+
+    /* 打开报告：mode=folder 在资源管理器里定位并选中；mode=file 用默认程序打开 PDF。
+       带 path 就打开指定的那一份（历史列表），否则用最新一份。 */
+    '/preferences/report/open': {
+      methods: ['POST', 'GET'],
+      handler: (q, body) => {
+        let mode = String(body?.mode || 'folder')
+        if (!body?.mode) { try { mode = String(q?.get?.('mode') || 'folder') } catch { /* ignore */ } }
+        let target = ''
+        let name = ''
+        const want = String(body?.path || '').trim()
+        if (want) {
+          const abs = resolve(want)
+          const low = abs.toLowerCase()
+          const root = resolve(REPORTS_DIR).toLowerCase()
+          const inside = low.startsWith(root + '\\') || low.startsWith(root + '/')
+          if (!inside || !/\.pdf$/i.test(abs) || !existsSync(abs)) return bad(400, '只能打开 reports 目录里的 PDF')
+          target = abs
+          name = basename(abs)
+        } else {
+          const info = latestReport()
+          if (!info?.pdf) return bad(404, '还没有生成过报告')
+          target = info.pdf
+          name = info.name || basename(info.pdf)
+        }
+        if (mode === 'file') {
+          try {
+            spawn('cmd.exe', ['/c', 'start', '', target], { windowsHide: true, detached: true, stdio: 'ignore' }).unref()
+            return ok({ ok: true, mode, path: target, name })
+          } catch (e) { return bad(500, String(e?.message ?? e)) }
+        }
+        const r = openPath(target)
+        return r.ok ? ok({ ...r, mode, name }) : bad(500, r.error || '打不开目录')
+      },
+    },
+
+    /* 手动重打一份 PDF（换机器、或想按现在的偏好再出一版） */
+    '/preferences/report/build': {
+      methods: ['POST'],
+      handler: async () => {
+        const mdPath = join(home, 'preference-report.md')
+        if (!existsSync(mdPath)) return bad(404, '还没有 preference-report.md，先读取一次账号偏好')
+        try {
+          const r = await buildReportPdf(readText(mdPath), '口味画像报告')
+          return r.ok ? ok(r) : bad(500, r.error || '打印失败')
+        } catch (e) { return bad(500, String(e?.message ?? e)) }
       },
     },
 
@@ -4165,7 +5264,7 @@ function maybeQueueQuickDownload(id, score) {
           ...r,
           headerUgoira: Boolean(r && r.headerId) && localUgoira(r.headerId),
         }))
-        return ok({ rounds, workspacePath: workspaceDirOf(pixiv), pushMode, order: ord })
+        return ok({ rounds, workspacePath: workspaceDirOf(pixiv), pushMode, order: ord, coverStack: state.config.coverStack === true })
       },
     },
 
@@ -4311,7 +5410,7 @@ function maybeQueueQuickDownload(id, score) {
         }
         const fromName = (v) => add(String(v || '').match(/_(\d{4,})$/)?.[1])
         try {
-          const lib = markUgoira(listLibraryCached(pixiv, st, { extraRoot: join(home, 'Download') }))
+          const lib = markUgoira(listLibraryCached(pixiv, st, { extraRoot: dlRoot() }))
           for (const w of lib.works || []) { add(w.id); fromName(w.name) }
         } catch (e) { log(`新的卡片检查：扫作品库失败 ${e?.message ?? e}`) }
         for (const r of Object.values(st.works || {})) for (const k of Object.keys(r || {})) add(k)
@@ -4338,7 +5437,32 @@ function maybeQueueQuickDownload(id, score) {
       handler: () => {
         dlPrune()
         const jobs = Array.from(dlJobs.values()).sort((a, b) => b.at - a.at).slice(0, 80)
-        return ok({ jobs })
+        return ok({ jobs, dq: dqSnapshot(), pending: pendingStat(), pf: { ...PF } })
+      },
+    },
+
+    '/dl/scan': {
+      methods: ['POST'],
+      handler: () => ok({ queued: dqScan(), dq: dqSnapshot(), pending: pendingStat(true) }),
+    },
+
+    '/dl/retry': {
+      methods: ['POST'],
+      handler: () => {
+        dlNetFail.at = 0; dlNetFail.msg = ''
+        const now = Date.now()
+        for (const [k, v] of dlFail) if (now - Number(v.at || 0) > 60 * 1000) dlFail.delete(k)
+        dqRetry()
+        const n = dqScan()
+        return ok({ requeued: n, dq: dqSnapshot() })
+      },
+    },
+
+    '/dl/pause': {
+      methods: ['POST'],
+      handler: (q, body) => {
+        DQ.paused = body?.paused === undefined ? !DQ.paused : !!body.paused
+        return ok({ paused: DQ.paused, dq: dqSnapshot() })
       },
     },
 
@@ -4505,6 +5629,12 @@ function maybeQueueQuickDownload(id, score) {
     '/fast/run': {
       methods: ['POST'],
       handler: async (q, body) => {
+        /* 同一时刻只允许一轮：另一个页面 / 双击 / 重挂载重复调用时，回报「已经在跑」让前端跟进度，
+           绝不能再起一轮去抢同一个批次（那会把前一轮顶掉，界面显示「收了 0 件」）。 */
+        await refreshPresets()
+        if (fastProg && fastProg.running && Date.now() - Number(fastProg.updatedAt || 0) < 3 * 60 * 1000) {
+          return ok({ busy: true, progress: fastProg })
+        }
         if (jobRunning('pref-read')) return bad(409, '正在读取账号偏好（约 3 分钟），这段时间不能跑一轮；可以先给已有卡片打分，等它读完再来。')
         const st = load()
         const preset = normalizePreset(body?.preset || activePreset(st))
@@ -4522,7 +5652,7 @@ function maybeQueueQuickDownload(id, score) {
           try {
             const normT = (t) => String(t || '').toLowerCase().replace(/[\s_\-（）()]/g, '')
             const favR18g = (st.config.favoriteTags || []).some((t) => normT(t) === 'r18g')
-            const lib = listLibraryCached(pixiv, st, { extraRoot: join(home, 'Download') })
+            const lib = listLibraryCached(pixiv, st, { extraRoot: dlRoot() })
             const r18gIds = new Set()
             let r18gLibrary = 0
             for (const w of lib.works || []) {
@@ -4553,7 +5683,7 @@ function maybeQueueQuickDownload(id, score) {
         const skip = new Set()
         let libraryWorks = []
         try {
-          const lib = listLibraryCached(pixiv, st)
+          const lib = listLibraryCached(pixiv, st, { extraRoot: dlRoot() })
           libraryWorks = Array.isArray(lib?.works) ? lib.works : []
           for (const w of libraryWorks) {
             if (w?.id) skip.add(String(w.id))
@@ -4571,31 +5701,49 @@ function maybeQueueQuickDownload(id, score) {
         /* 跑多轮：整批共用一份抓图额度。batchId 由客户端在开跑时生成，续跑沿用同一个。 */
         const batchId = String(body?.batchId || '').trim()
         const batchRounds = Math.max(1, Math.min(20, Number(body?.batchRounds) || 1))
+        const batchIndex = Math.max(1, Math.min(batchRounds, Number(body?.batchIndex) || 1))
         let bState = null
         if (batchId) {
           bState = fastBatches.get(batchId) || null
           if (!bState) {
             const perRound = Math.max(1, Math.min(16, Number(preset.cards) || 16))
-            bState = { cap: perRound * batchRounds * 5, used: 0, pool: [], usedIds: new Set(), rounds: batchRounds, createdAt: Date.now() }
+            bState = { cap: perRound * batchRounds * 7, used: 0, pool: [], rest: [], usedIds: new Set(), rounds: batchRounds, completed: 0, createdAt: Date.now() }
             fastBatches.set(batchId, bState)
-            log(`跑多轮：整批抓图额度 ${bState.cap} 次（每轮 ${perRound} 张 × ${batchRounds} 轮 × 5）`)
+            log(`跑多轮：整批候选目标 ${bState.cap} 件（每轮 ${perRound} 张 × 7 × ${batchRounds} 轮），每轮按单轮上限分轮补齐、未检候选跨轮结转`)
           }
+          bState.completed = Math.max(0, Number(bState.completed) || 0)
+          if (!Array.isArray(bState.rest)) bState.rest = []
           for (const [k, v] of fastBatches) if (Date.now() - v.createdAt > 2 * 3600 * 1000) fastBatches.delete(k)
         }
-        fastProg = { running: true, phase: 'start', target: Math.max(1, Math.min(16, Number(preset.cards) || 16)), scanned: 0, checked: 0, got: 0, updatedAt: Date.now() }
+        const batchProg = bState ? { id: batchId, i: batchIndex, n: bState.rounds, completed: bState.completed, pool: bState.pool.length } : null
+        fastProg = { running: true, phase: 'start', target: Math.max(1, Math.min(16, Number(preset.cards) || 16)), scanned: 0, checked: 0, got: 0, batch: batchProg, updatedAt: Date.now() }
         saveFastProg(true)
         const blTags = String((load().config.blacklistTags) || '').split(/[;；,，\n]/).map((x) => String(x || '').trim()).filter(Boolean)
         if (blTags.length) preset.blockTags = [...new Set([...(preset.blockTags || []), ...blTags])]
+        /* 壁纸类不搞一刀切：R18 收不收看主人近期在收什么。
+           近期 R18 占比 p → 这一轮收 R18 的概率 clamp(0.12 + p*0.75, 0.12, 0.85)；
+           掷中了用 all+r18（安全图照收），没掷中只收安全向。只对「默认 all」的壁纸轮生效。 */
+        let wallR18Roll = null
+        if ((String(preset.ratio || "") === "wide" || String(preset.ratio || "") === "tall") && String(preset.ratingMode || "all") === "all") {
+          const pctR = recentR18Ratio(pixiv, st)
+          const chance = Math.max(0.12, Math.min(0.85, 0.12 + pctR * 0.75))
+          const hitR = Math.random() < chance
+          preset.ratingMode = hitR ? "all+r18" : "all"
+          wallR18Roll = { pct: Math.round(pctR * 100), chance: Math.round(chance * 100), hit: hitR }
+          log("壁纸轮 R18 掷骰：近期 R18 占比 " + wallR18Roll.pct + "%，本轮" + (hitR ? "允许" : "不收") + " R18（概率 " + wallR18Roll.chance + "%）")
+        }
+        /* 普通预设只影响排序；壁纸兼作淘汰线。同一轮只取一次，保留显式 0。 */
+        preset.softBm = preset.softBm ?? __presetsMod.mod.wallSoftBmSaved() ?? st.config?.wallSoftBm ?? 300
         let res
         try {
           res = await (await loadFastrun()).runFastRound({
             home, pixiv, preset, skipIds: skip, log,
             libraryWorks,
             dryRun,
-            batch: bState ? { remaining: bState.cap - bState.used, usedIds: bState.usedIds, pool: bState.pool } : null,
+            batch: bState ? { remaining: bState.cap - bState.used, usedIds: bState.usedIds, pool: bState.pool, rest: Array.isArray(bState.rest) ? bState.rest : [], rounds: bState.rounds, roundsLeft: Math.max(1, bState.rounds - bState.completed) } : null,
             visionSelect: async (args) => (await loadVision()).scoreWorks(ctx, { home, config: load().config || {}, ...args, log }),
             onProgress: (pg) => {
-              fastProg = { ...pg, running: true, updatedAt: Date.now(), net: { route: (() => { try { return currentRoute() } catch { return '' } })(), tries: (() => { try { return routeReport() } catch { return [] } })() } }
+              fastProg = { ...pg, running: true, batch: batchProg ? { ...batchProg, pool: bState.pool.length } : null, updatedAt: Date.now(), net: { route: (() => { try { return currentRoute() } catch { return '' } })(), tries: (() => { try { return routeReport() } catch { return [] } })() } }
               saveFastProg()
             },
           })
@@ -4629,12 +5777,17 @@ function maybeQueueQuickDownload(id, score) {
         if (bState) {
           bState.used += Number(res?.fetched) || 0
           if (Array.isArray(res?.pool)) bState.pool = res.pool
+          /* 首轮搜到、没排进详情名额的候选：留给后面几轮补差额，不用重新搜索 */
+          if (Array.isArray(res?.rest)) bState.rest = res.rest
+          if (res?.round && Number(res?.staged) > 0) bState.completed = Math.max(bState.completed, batchIndex)
           try {
             const rd = loadRound(pixiv, res.round)
             for (const it of rd.items || []) bState.usedIds.add(String(it.id))
           } catch { /* 记不上不影响下一轮 */ }
-          batchOut = { id: batchId, cap: bState.cap, used: bState.used, left: Math.max(0, bState.cap - bState.used), pool: bState.pool.length }
-          log(`跑多轮：抓图额度已用 ${bState.used} / ${bState.cap}（池里还剩 ${bState.pool.length} 件）`)
+          batchOut = { id: batchId, i: batchIndex, n: bState.rounds, completed: bState.completed, roundsLeft: Math.max(0, bState.rounds - bState.completed), cap: bState.cap, used: bState.used, left: Math.max(0, bState.cap - bState.used), pool: bState.pool.length, rest: bState.rest.length }
+          fastProg.batch = { ...(fastProg.batch || batchOut), i: batchIndex, n: bState.rounds, completed: bState.completed, pool: bState.pool.length, rest: bState.rest.length }
+          log(`跑多轮：已查详情 ${bState.used} / ${bState.cap} 次（整批池还剩 ${bState.pool.length} 件，未检候选 ${bState.rest.length} 件，完成 ${bState.completed}/${bState.rounds} 轮）`)
+          saveFastProg(true)
         }
         if (res?.round && res?.staged > 0) {
           try {
@@ -4658,7 +5811,7 @@ function maybeQueueQuickDownload(id, score) {
         /* 这一轮真正走了哪条路：直连还是某个代理，以及中间换过几次 */
         const routeNow = (() => { try { return currentRoute() } catch { return '' } })()
         const tries = (() => { try { return routeReport() } catch { return [] } })()
-        return ok({ ...res, ms: Date.now() - t0, preset: preset.name, skipCount: skip.size, batch: batchOut, net: { route: routeNow, direct: !routeNow, tries } })
+        return ok({ ...res, ms: Date.now() - t0, preset: preset.name, ratioMode: String(preset.ratio || ''), ratingMode: String(preset.ratingMode || ''), wallR18: wallR18Roll, skipCount: skip.size, batch: batchOut, net: { route: routeNow, direct: !routeNow, tries } })
       },
     },
 
@@ -4668,7 +5821,7 @@ function maybeQueueQuickDownload(id, score) {
       handler: () => {
         try {
           const st = load()
-          const lib = listLibraryCached(pixiv, st)
+          const lib = listLibraryCached(pixiv, st, { extraRoot: dlRoot() })
           const taste = buildTaste({ home, pixiv, works: lib?.works || [], log })
           const style = st.config.tasteStyle || null
           /* XP 称号：从「喜欢什么样的异性类型」下手，而不是拿画风词硬拼 */
@@ -4703,7 +5856,7 @@ function maybeQueueQuickDownload(id, score) {
       handler: async () => {
         try {
           const st = load()
-          const lib = listLibraryCached(pixiv, st)
+          const lib = listLibraryCached(pixiv, st, { extraRoot: dlRoot() })
           const taste = buildTaste({ home, pixiv, works: lib?.works || [], log })
           const style = st.config.tasteStyle || null
           const styleAt = Number(st.config.tasteStyleAt || 0)
@@ -4713,18 +5866,26 @@ function maybeQueueQuickDownload(id, score) {
           /* 有结论时也只认「分析的这一刻」：分析时间点没变就交回上次那批，
              评分再动也不会换人，顺带省掉 6 次作者主页抓取 */
           const cardsCache = (st.config.tasteAuthorCards && typeof st.config.tasteAuthorCards === 'object') ? st.config.tasteAuthorCards : null
-          if (cardsCache && Number(cardsCache.at || 0) === styleAt && Array.isArray(cardsCache.cards) && cardsCache.cards.length) {
-            return ok({ cards: cardsCache.cards, styleAt, cached: true })
+          if (cardsCache && Number(cardsCache.at || 0) === styleAt && Number(cardsCache.v || 0) === 2 && Array.isArray(cardsCache.cards)) {
+            const kept = cardsCache.cards.filter((c) => String(c?.style || '').trim())
+            return ok({ cards: kept, styleAt, cached: true })
           }
-          const top = (taste.authors || []).slice(0, 6)
           const following = readJson(join(pixiv, 'following.json'), {})
           const pubIds = new Set((following.ids || []).map(String))
           const privIds = new Set((following.privateIds || []).map(String))
           const noteByName = new Map()
           for (const n of (style?.authorNotes || [])) {
             const nm = String(n?.artist || '').trim()
-            if (nm) noteByName.set(nm, String(n?.style || ''))
+            const line = String(n?.style || '').replace(/\s+/g, ' ').trim()
+            if (!nm || line.length < 4) continue
+            noteByName.set(nm, { style: line, dims: (n?.dims && typeof n.dims === 'object') ? n.dims : null })
           }
+          /* 主人 2026-12-11：没有画风注记的作者不上卡。候选池放大到前 20 位，
+             先按名字对上注记再抓主页（最多 6 位）；一个都对不上就交空数组，前端整块不渲染。 */
+          const top = (taste.authors || []).slice(0, 20)
+            .filter((a) => noteByName.has(String(a?.name || '').trim()))
+            .slice(0, 6)
+          if (!top.length) return ok({ cards: [], styleAt, cached: false })
           // 每个作者挑一件作品库里评分最高的作品，用来当卡片的头图（点开进作品详情）
           const repByArtist = new Map()
           for (const w of (lib?.works || [])) {
@@ -4741,6 +5902,7 @@ function maybeQueueQuickDownload(id, score) {
             const name = prof.name || String(a.name || id)
             const follow = privIds.has(id) ? 'private' : (pubIds.has(id) ? 'public' : 'none')
             const rep = repByArtist.get(id) || null
+            const note = noteByName.get(String(a.name || '').trim()) || noteByName.get(name.trim()) || null
             return {
               id,
               name,
@@ -4748,7 +5910,8 @@ function maybeQueueQuickDownload(id, score) {
               signature: prof.signature || '',
               links: prof.links || [],
               follow,
-              style: noteByName.get(String(a.name || '').trim()) || noteByName.get(name.trim()) || '',
+              style: note ? note.style : '',
+              dims: note ? note.dims : null,
               avgScore: Number(a.avgScore || 0),
               n: Number(a.n || 0),
               breakout: Number(a.breakout || 0),
@@ -4756,27 +5919,27 @@ function maybeQueueQuickDownload(id, score) {
               work: rep || null,
             }
           }))
-          try { st.config.tasteAuthorCards = { at: styleAt, cards }; save() } catch { /* 存不下不影响这次显示 */ }
+          try { st.config.tasteAuthorCards = { at: styleAt, v: 2, cards: cards.filter((c) => String(c?.style || '').trim()) }; save() } catch { /* 存不下不影响这次显示 */ }
           return ok({ cards, styleAt, cached: false })
         } catch (e) { return bad(500, String(e?.message ?? e).slice(0, 200)) }
       },
     },
 
-    /** 重新用多模态分析画风（默认取评分最高的 6 件） */
+    /** 重新用多模态分析画风（默认取最近最多 25 件高分样本） */
     '/taste/style/refresh': {
       methods: ['POST'],
       handler: async (q, body) => {
         const work = async (tick) => {
           tick('挑选评分最高的作品作为画像样本')
           const st = load()
-          const pack = pickTasteSamples(st, { max: 12 })
+          const pack = pickTasteSamples(st, { max: 25 })
           let samples = pack.samples
           if (!samples.length) {
-            const lib = listLibraryCached(pixiv, st)
+            const lib = listLibraryCached(pixiv, st, { extraRoot: dlRoot() })
             samples = (lib?.works || [])
               .filter((w) => Number.isFinite(Number(w.userScore)) && w.id)
               .sort((a, b) => Number(b.userScore) - Number(a.userScore) || 0)
-              .slice(0, 8)
+              .slice(0, 25)
               .map((w) => ({ id: w.id, title: w.title, artist: w.artist, tags: w.tags || [], score: w.userScore, source: '作品库（兜底）' }))
           }
           if (!samples.length) throw new Error('作品库还没有带评分的作品。先多打几个 9/10 分再分析，数据越多越准。')
@@ -4790,6 +5953,8 @@ function maybeQueueQuickDownload(id, score) {
             source: 'library-top-rated',
             preferProvider: String(body?.provider || ''),
             preferModel: String(body?.model || ''),
+            maxSamples: 25,
+            batch: 5,
             log,
           })
           if (!style.ok) throw new Error(style.error || '画风分析失败')
@@ -5010,7 +6175,7 @@ function maybeQueueQuickDownload(id, score) {
         const state = load()
         /* 统计看「现在」的标签：元数据 + 手改（tagAdd/tagRm）+ 分级/AI 标记，缺一样就会出现
            「卡片上是 R-18G，统计里 0 件」这种自相矛盾 */
-        const works = (listLibraryCached(pixiv, state, { extraRoot: join(home, 'Download') }).works || []).map((w) => {
+        const works = (listLibraryCached(pixiv, state, { extraRoot: dlRoot() }).works || []).map((w) => {
           try { applyWorkMeta(state, w); shareTagEdits(state, w); applyTagEdits(w); applyGradeEdits(w) } catch { /* ignore */ }
           return w
         })
@@ -5217,6 +6382,7 @@ function maybeQueueQuickDownload(id, score) {
     '/presets': {
       methods: ['GET'],
       handler: async () => {
+        await refreshPresets()
         const st = load()
         return ok({ presets: allPresets(st), active: activePreset(st) })
       },
@@ -5264,7 +6430,12 @@ function maybeQueueQuickDownload(id, score) {
         save()
         const scrollPatch = presetToScrollPatch(hit)
         scrollPatch.targetTags = Array.isArray(st.config.targetTags) ? st.config.targetTags.slice(0, 50) : []
-        return ok({ active: name, preset: hit, scrollPatch })
+        /* 严格度：预设自带（壁纸固定 strict）优先，否则跟全局 —— 前端据此同步顶栏胶囊，
+           切回普通预设时自然回到主人原来那档。 */
+        const effStrict = ['strict', 'balance', 'quantity'].includes(String(hit.strictness))
+          ? String(hit.strictness)
+          : (['strict', 'balance', 'quantity'].includes(String(st.config.runStrictness)) ? String(st.config.runStrictness) : 'balance')
+        return ok({ active: name, preset: hit, scrollPatch, effectiveStrictness: effStrict })
       },
     },
 
@@ -5353,9 +6524,18 @@ function maybeQueueQuickDownload(id, score) {
           const f = extOfImage(join(dir, 'thumbs'), safeFile(item.cover))
           if (f) return out(f)
         }
+        if (wantW >= 1400) {
+          const origF = join(dir, 'thumbs', `${id}.orig.jpg`)
+          if (existsSync(origF)) return out(origF)
+        }
+        if (wantW >= 900) {
+          const bigF = join(dir, 'thumbs', `${id}.big.jpg`)
+          if (existsSync(bigF)) return out(bigF)
+        }
         for (const ext of ['.jpg', '.jpeg', '.png', '.webp']) {
           const f = join(dir, 'thumbs', `${id}${ext}`)
-          if (existsSync(f)) return out(f)
+          /* 要 1200 的时候别拿 360 的缓存顶上，往下走去取 _master1200 */
+          if (existsSync(f)) { if (wantW >= 900) break; return out(f) }
         }
         const saved = item.dir ? join(item.dir) : ''
         if (saved && existsSync(saved)) {
@@ -5369,13 +6549,15 @@ function maybeQueueQuickDownload(id, score) {
         }
         /* 还是没有：现取一次（R-18 也照取），写进这一轮 thumbs/ 再回给页面 */
         try {
-          const buf = await thumbImage(home, id)
+          const big = wantW >= 900
+          const orig = wantW >= 1400
+          const buf = await thumbImage(home, id, big, orig)
           if (buf && buf.length) {
             try {
               mkdirSync(join(dir, 'thumbs'), { recursive: true })
-              writeFileSync(join(dir, 'thumbs', `${id}.jpg`), buf)
+              writeFileSync(join(dir, 'thumbs', orig ? `${id}.orig.jpg` : big ? `${id}.big.jpg` : `${id}.jpg`), buf)
             } catch { /* 写盘失败不影响这次预览 */ }
-            return { status: 200, body: buf, type: 'image/jpeg', cache: 'no-cache' }
+            return { status: 200, body: buf, type: 'image/jpeg', cache: 'public, max-age=86400', headers: { 'content-length': String(buf.length) } }
           }
         } catch { /* 落回 404 */ }
         return {
@@ -5422,22 +6604,26 @@ function maybeQueueQuickDownload(id, score) {
       handler: async (q) => {
         const id = String(q.get('id') || '').trim()
         if (!/^\d{1,12}$/.test(id)) return bad(400, 'id 不合法')
+        /* 三档各存各的，小图不许冒充大图：壁纸卡要 1600 的时候再拿 360 顶上就是糊的证据 */
+        const wantW2 = bodyInt(q.get('w'), 360)
+        const orig2 = wantW2 >= 1400
+        const big2 = wantW2 >= 900
         const cacheDir = join(home, 'thumbs-lib')
-        const cacheFile = join(cacheDir, id + '.jpg')
-        if (existsSync(cacheFile)) return { status: 200, body: readFileSync(cacheFile), type: 'image/jpeg', cache: 'public, max-age=86400' }
+        const cacheFile = join(cacheDir, id + (orig2 ? '.orig.jpg' : big2 ? '.big.jpg' : '.jpg'))
+        if (existsSync(cacheFile)) return sendFile(cacheFile)
         try {
           const dir = findDirById(id)
           if (dir) {
             const files = imageFilesOfWork(dir)
             if (files.length) {
               const f = join(dir, files[0])
-              if (existsSync(f)) return serveThumb(f, bodyInt(q.get('w'), 360))
+              if (existsSync(f)) return serveThumb(f, wantW2)
             }
           }
-          const buf = await thumbImage(home, id)
+          const buf = await thumbImage(home, id, big2, orig2)
           if (buf && buf.length) {
             try { mkdirSync(cacheDir, { recursive: true }); writeFileSync(cacheFile, Buffer.from(buf)) } catch { /* 缓存写不进就照常返回 */ }
-            return { status: 200, body: buf, type: 'image/jpeg', cache: 'public, max-age=86400' }
+            return { status: 200, body: buf, type: 'image/jpeg', cache: 'public, max-age=86400', headers: { 'content-length': String(buf.length) } }
           }
         } catch { /* ignore */ }
         return { status: 404, body: Buffer.alloc(0), type: 'text/plain' }
@@ -5499,6 +6685,119 @@ function maybeQueueQuickDownload(id, score) {
       },
     },
 
+    /** 满分 10.0 四季贴图路由（声明见 routes 之前的 FM_*） */
+    '/fullmark': {
+      methods: ['GET'],
+      handler: (q) => {
+        const season = fmSeason(q) || 'autumn'
+        /* 轮换开关（默认关）：关着就固定「全年」那张，不再按季节换 */
+        let cycle = false
+        try { cycle = load().config?.fullmarkCycle === true } catch { /* 读不到按关 */ }
+        /* 1) 全局自定义优先（不论开不开轮换） */
+        const all = fmFind('all')
+        if (all) return { ...sendFile(all), cache: 'no-cache' }
+        /* 2) 开着轮换：单季自定义 → 该季内置 */
+        if (cycle) {
+          const own = fmFind(season)
+          if (own) return { ...sendFile(own), cache: 'no-cache' }
+          const builtin = FM_BUILTIN(season)
+          if (existsSync(builtin)) return { ...sendFile(builtin), cache: 'no-cache' }
+        }
+        /* 3) 不轮换 / 兜底：新的「全年」默认图 → 旧的全年火焰图 → 该季内置 */
+        const allBuiltin = FM_BUILTIN_ALL()
+        if (allBuiltin) return { ...sendFile(allBuiltin), cache: 'no-cache' }
+        const old = join(PLUGIN_DIR, 'assets', 'fullmark.png')
+        if (existsSync(old)) return { ...sendFile(old), cache: 'no-cache' }
+        const fallback = FM_BUILTIN(season)
+        if (existsSync(fallback)) return { ...sendFile(fallback), cache: 'no-cache' }
+        return bad(404, '满分图不见了')
+      },
+    },
+    '/fullmark/preview': {
+      methods: ['GET'],
+      handler: (q) => {
+        const key = String((q && typeof q.get === 'function' ? q.get('key') : '') || '').toLowerCase()
+        if (key === 'all') {
+          const own = fmFind('all')
+          if (own) return { ...sendFile(own), cache: 'no-cache' }
+          const allBuiltin = FM_BUILTIN_ALL()
+          if (allBuiltin) return { ...sendFile(allBuiltin), cache: 'no-cache' }
+          const old = join(PLUGIN_DIR, 'assets', 'fullmark.png')
+          if (existsSync(old)) return { ...sendFile(old), cache: 'no-cache' }
+          const cur = FM_BUILTIN(seasonOfDate(new Date().toISOString()))
+          if (existsSync(cur)) return { ...sendFile(cur), cache: 'no-cache' }
+          return bad(404, '满分图不见了')
+        }
+        if (!FM_SEASONS.includes(key)) return bad(400, 'key 要是 all 或某个季节')
+        const own = fmFind(key)
+        if (own) return { ...sendFile(own), cache: 'no-cache' }
+        const builtin = FM_BUILTIN(key)
+        if (existsSync(builtin)) return { ...sendFile(builtin), cache: 'no-cache' }
+        return bad(404, '这一季没有图')
+      },
+    },
+    '/fullmark/state': {
+      methods: ['GET'],
+      handler: () => {
+        const st = load()
+        const custom = {}
+        for (const k of ['all', ...FM_SEASONS]) custom[k] = Boolean(fmFind(k))
+        return ok({
+          cycle: st.config?.fullmarkCycle === true,
+          lock: st.config?.fullmarkLock === true,
+          off: st.config?.fullmarkOff === true,
+          current: seasonOfDate(new Date().toISOString()),
+          custom,
+          recommended: '显示区 88×76（贴在卡片右上角，整图按比例完整显示，不裁切）；宽 1200–1600 横图或方形都行，数字居中、四周留装饰，jpg/png/webp，30MB 以内',
+        })
+      },
+    },
+    '/fullmark/upload': {
+      methods: ['POST'],
+      handler: (q, body) => {
+        const season = String(body?.season || '').toLowerCase()
+        if (season !== 'all' && !FM_SEASONS.includes(season)) return bad(400, 'season 要是 all 或某个季节')
+        const data = String(body?.data || '')
+        if (!data) return bad(400, '没有收到图片数据')
+        let buf
+        try { buf = Buffer.from(data, 'base64') } catch { return bad(400, '数据不是合法的 base64') }
+        if (!buf.length) return bad(400, '图片是空的')
+        if (buf.length > 30 * 1024 * 1024) return bad(400, '图片太大（上限 30MB）')
+        const head = buf.subarray(0, 12)
+        let ext = ''
+        if (head[0] === 0xff && head[1] === 0xd8) ext = 'jpg'
+        else if (head[0] === 0x89 && head[1] === 0x50) ext = 'png'
+        else if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') ext = 'webp'
+        if (!ext) return bad(400, '只支持 jpg / png / webp')
+        try { mkdirSync(fmDir(), { recursive: true }) } catch { /* ignore */ }
+        /* 先删掉这个 key 的旧后缀，避免 all.png 和 all.jpg 并存 */
+        for (const old of ['png', 'jpg', 'jpeg', 'webp']) {
+          const f = join(fmDir(), season + '.' + old)
+          if (existsSync(f)) { try { rmSync(f, { force: true }) } catch { /* ignore */ } }
+        }
+        writeFileSync(join(fmDir(), season + '.' + ext), buf)
+        log('满分图已自定义：' + season + '（' + (buf.length / 1024).toFixed(0) + ' KB）')
+        return ok({ season, bytes: buf.length, ext })
+      },
+    },
+    '/fullmark/reset': {
+      methods: ['POST'],
+      handler: (q, body) => {
+        const season = String(body?.season || '').toLowerCase()
+        if (season && season !== 'all' && !FM_SEASONS.includes(season)) return bad(400, 'season 不合法')
+        const keys = season ? [season] : ['all', ...FM_SEASONS]
+        let n = 0
+        for (const k of keys) {
+          for (const ext of ['png', 'jpg', 'jpeg', 'webp']) {
+            const f = join(fmDir(), k + '.' + ext)
+            if (existsSync(f)) { try { rmSync(f, { force: true }); n += 1 } catch { /* ignore */ } }
+          }
+        }
+        log('满分图已恢复内置：' + (season || '全部'))
+        return ok({ reset: true, removed: n })
+      },
+    },
+
     /** 内置背景原图（b1..b6 随插件分发） */
     '/bg/file': {
       methods: ['GET'],
@@ -5551,6 +6850,147 @@ function maybeQueueQuickDownload(id, score) {
         const dim = probeImageSize(buf, ext)
         log('顶栏横幅已换成自定义图（' + (buf.length / 1024).toFixed(0) + ' KB' + (dim ? '，' + dim.width + '×' + dim.height : '') + '）')
         return ok({ bytes: buf.length, ext, width: dim ? dim.width : null, height: dim ? dim.height : null })
+      },
+    },
+
+    /** 顶栏横幅多图库：列表（内置默认图在前，上传的在后，含轮播间隔与时段） */
+    '/tipbar/list': {
+      methods: ['GET'],
+      handler: () => {
+        const idx = readBannerIndex(home)
+        const hset = new Set(idx.hidden)
+        const items = [
+          ...builtinBanners().map((b) => ({
+            id: b.id, ext: b.ext, w: b.w, h: b.h, bytes: b.bytes,
+            name: b.name, credit: b.credit, url: b.url,
+            addedAt: 0, builtin: true, hidden: hset.has(b.id),
+          })),
+          ...idx.items.map((x) => ({ ...x, credit: '', url: '', builtin: false, hidden: false })),
+        ]
+        return ok({ items, intervalMs: idx.intervalMs, segments: idx.segments, mode: idx.mode })
+      },
+    },
+
+    /** 单张横幅文件（内置的走 assets，上传的走数据目录；gif 也能直接播） */
+    '/tipbar/file': {
+      methods: ['GET'],
+      handler: (q) => {
+        const id = String(q?.get?.('id') || '').replace(/[^a-z0-9]/gi, '')
+        if (!id) return bad(400, '没有 id')
+        const b = builtinById(id)
+        if (b) return { ...sendFile(b.path), cache: 'public, max-age=86400' }
+        const idx = readBannerIndex(home)
+        const it = idx.items.find((x) => x.id === id)
+        if (!it) return bad(404, '这张横幅不在了')
+        return { ...sendFile(join(bannersDir(home), it.id + '.' + it.ext)), cache: 'public, max-age=86400' }
+      },
+    },
+
+    /** 内置横幅只能隐藏 / 恢复，不能删 */
+    '/tipbar/hide': {
+      methods: ['POST'],
+      handler: (q, body) => {
+        const id = String(body?.id || '').replace(/[^a-z0-9]/gi, '')
+        if (!builtinById(id)) return bad(404, '内置横幅里没有这张')
+        const idx = readBannerIndex(home)
+        const set = new Set(idx.hidden)
+        if (body?.hidden === false) set.delete(id); else set.add(id)
+        idx.hidden = [...set]
+        writeBannerIndex(home, idx)
+        return ok({ hidden: idx.hidden })
+      },
+    },
+
+    /** 往横幅库里加一张（jpg / png / webp / gif，base64 直传，不重编码，gif 不会被拍平） */
+    '/tipbar/add': {
+      methods: ['POST'],
+      handler: (q, body) => {
+        const data = String(body?.data || '')
+        if (!data) return bad(400, '没有收到图片数据')
+        let buf
+        try { buf = Buffer.from(data, 'base64') } catch { return bad(400, '数据不是合法的 base64') }
+        if (!buf.length) return bad(400, '图片是空的')
+        if (buf.length > 48 * 1024 * 1024) return bad(400, '图太大（上限 48MB，动图再压一下）')
+        const ext = bannerExtOf(buf)
+        if (!ext) return bad(400, '只支持 jpg / png / webp / gif')
+        const idx = readBannerIndex(home)
+        if (idx.items.length >= BANNER_MAX_ITEMS) return bad(400, '最多 ' + BANNER_MAX_ITEMS + ' 张，先删掉几张')
+        const id = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+        try { mkdirSync(bannersDir(home), { recursive: true }) } catch { /* 已有 */ }
+        writeFileSync(join(bannersDir(home), id + '.' + ext), buf)
+        const dim = probeImageSize(buf, ext)
+        const item = {
+          id, ext,
+          w: dim ? dim.width : null, h: dim ? dim.height : null,
+          bytes: buf.length,
+          name: String(body?.name || '').slice(0, 80),
+          addedAt: Date.now(),
+        }
+        idx.items.push(item)
+        writeBannerIndex(home, idx)
+        log('顶栏横幅 +1（' + ext + '，' + (buf.length / 1024).toFixed(0) + ' KB，共 ' + idx.items.length + ' 张）')
+        return ok({ item, total: idx.items.length })
+      },
+    },
+
+    /** 删一张 */
+    '/tipbar/remove': {
+      methods: ['POST'],
+      handler: (q, body) => {
+        const id = String(body?.id || '').replace(/[^a-z0-9]/gi, '')
+        if (!id) return bad(400, '没有 id')
+        if (builtinById(id)) return bad(400, '内置横幅删不掉，点「隐藏」就行')
+        const idx = readBannerIndex(home)
+        const it = idx.items.find((x) => x.id === id)
+        if (!it) return bad(404, '这张横幅不在了')
+        try { rmSync(join(bannersDir(home), it.id + '.' + it.ext), { force: true }) } catch { /* 删不掉就留在盘上 */ }
+        idx.items = idx.items.filter((x) => x.id !== id)
+        idx.segments = idx.segments.map((s) => ({ ...s, ids: s.ids.filter((x) => x !== id) }))
+        writeBannerIndex(home, idx)
+        return ok({ total: idx.items.length })
+      },
+    },
+
+    /** 调顺序：dir = -1 上移 / 1 下移 */
+    '/tipbar/move': {
+      methods: ['POST'],
+      handler: (q, body) => {
+        const id = String(body?.id || '').replace(/[^a-z0-9]/gi, '')
+        const dir = Number(body?.dir) < 0 ? -1 : 1
+        const idx = readBannerIndex(home)
+        const i = idx.items.findIndex((x) => x.id === id)
+        if (i < 0) return bad(404, '这张横幅不在了')
+        const j = i + dir
+        if (j >= 0 && j < idx.items.length) {
+          const tmp = idx.items[i]
+          idx.items[i] = idx.items[j]
+          idx.items[j] = tmp
+          writeBannerIndex(home, idx)
+        }
+        return ok({ items: idx.items })
+      },
+    },
+
+    /** 轮播设置：间隔、顺序/随机、最多 7 段时段 */
+    '/tipbar/settings': {
+      methods: ['POST'],
+      handler: (q, body) => {
+        const idx = readBannerIndex(home)
+        if (body?.intervalMs !== undefined) idx.intervalMs = clampInt(body.intervalMs, 2000, 120000, 5000)
+        if (body?.mode === 'order' || body?.mode === 'random') idx.mode = body.mode
+        if (Array.isArray(body?.segments)) {
+          idx.segments = body.segments.slice(0, BANNER_MAX_SEGMENTS)
+            .map((s) => ({
+              from: hhmmOf(s && s.from),
+              to: hhmmOf(s && s.to),
+              ids: (Array.isArray(s && s.ids) ? s.ids : []).map(String)
+                .filter((id) => builtinById(id) || idx.items.some((it) => it.id === id))
+                .slice(0, BANNER_MAX_ITEMS),
+            }))
+            .filter((s) => s.from && s.to)
+        }
+        writeBannerIndex(home, idx)
+        return ok(idx)
       },
     },
 
@@ -5629,6 +7069,8 @@ function maybeQueueQuickDownload(id, score) {
         // 先看 VPN / 代理软件开没开（端口在监听才算开）——这是用户点名要的第一步
         let vpn = null
         try { vpn = await vpnStatus() } catch { vpn = null }
+        let tunnel = { on: false, name: '' }
+        try { tunnel = tunnelInfo() } catch { /* ignore */ }
         let reachable = false
         let reason = ''
         // 一次 TLS 超时不该把整轮拦死：失败重试一次，仍不通才算真断
@@ -5641,9 +7083,11 @@ function maybeQueueQuickDownload(id, score) {
           } catch (e) {
             reason = String(e?.message ?? e).slice(0, 180)
             if (attempt === 0) await new Promise((r) => setTimeout(r, 800))
-            else log('预检失败（已重试一次）：' + reason)
           }
         }
+        /* 两种没过的情况都留一行日志：抛异常（超时 / 429 / 非 JSON）和「返回空结果」。
+           以前只记前者 —— 多轮第 2 轮被空结果拦下时日志里什么都没有，查不出整批为什么停。 */
+        if (!reachable) log('预检没过（已重试一次）：' + (reason || 'pixiv 没响应'))
         let net = null
         if (!reachable) {
           try { net = await probeNetwork() } catch { net = null }
@@ -5699,7 +7143,8 @@ function maybeQueueQuickDownload(id, score) {
           reason: passed ? '' : hint,
           detail: reason,
           vpn: vpn ? { required: Boolean(vpn.required), proxyUrl: vpn.proxyUrl, host: vpn.host, port: vpn.port, portOpen: Boolean(vpn.portOpen), autoStart: Boolean(vpn.autoStart), exe: vpn.exe, exeExists: Boolean(vpn.exeExists), waitSec: vpn.waitSec } : null,
-          net: net ? { vpnPorts: net.vpnPorts || [], directOk: Boolean(net.directOk), configProxy: net.configProxy || '', error: net.error || '' } : null,
+          net: net ? { vpnPorts: net.vpnPorts || [], directOk: Boolean(net.directOk), configProxy: net.configProxy || '', error: net.error || '', tunnel: net.tunnel || tunnel } : null,
+          tunnel,
           at: Date.now(),
         })
       },
@@ -5879,7 +7324,7 @@ function maybeQueueQuickDownload(id, score) {
           .map((x) => String(x ?? '').replace(/\D/g, '')).filter(Boolean))].slice(0, 60)
         if (!ids.length) return ok({ items: [] })
         const st = load()
-        const lib = listLibraryCached(pixiv, st, { extraRoot: join(home, 'Download') })
+        const lib = listLibraryCached(pixiv, st, { extraRoot: dlRoot() })
         const byId = new Map()
         for (const w of (lib.works || [])) if (w && w.id) byId.set(String(w.id), w)
         const cols = lib.collections || []
@@ -6008,7 +7453,8 @@ function maybeQueueQuickDownload(id, score) {
         save()
         feedback()
         try { resetLibAll() } catch { /* ignore */ }
-        const autoDownload = score === null ? false : maybeQueueQuickDownload(id, score)
+        /* 检索里打分：分数够也不再立刻下（收集时由 /card-dl/flush 统一触发） */
+        const autoDownload = false
         return ok({ id, score, autoDownload, collected: Boolean(qw) })
       },
     },
@@ -6027,6 +7473,10 @@ function maybeQueueQuickDownload(id, score) {
           rating: String((x && x.rating) || 'all'),
           xRestrict: bodyInt(x && x.xRestrict, 0),
           tags: Array.isArray(x && x.tags) ? x.tags.map(String).slice(0, 30) : [],
+          /* 每件可以自带分数：批量收进来时各件分数不一样，不能只吃一个 body.score */
+          score: (x && x.score !== undefined && x.score !== null && x.score !== '' && Number.isFinite(Number(x.score)))
+            ? Math.max(0, Math.min(10, Math.round(Number(x.score))))
+            : null,
         })).filter((x) => /^\d{3,12}$/.test(x.id)).slice(0, 40)
         if (!items.length) return bad(400, '没有合法的作品')
         const st = load()
@@ -6059,9 +7509,11 @@ function maybeQueueQuickDownload(id, score) {
           st.quickWorks = st.quickWorks || {}
           const prev = st.quickWorks[it.id] || {}
           st.quickWorks[it.id] = { ...prev, ...it, name, at: new Date().toISOString(), collection: target || '' }
-          const sc = Number.isFinite(Number(body?.score))
-            ? Number(body.score)
-            : (st.quickScores && st.quickScores[it.id] ? Number(st.quickScores[it.id].score) : null)
+          const sc = Number.isFinite(Number(it.score))
+            ? Number(it.score)
+            : (Number.isFinite(Number(body?.score))
+              ? Number(body.score)
+              : (st.quickScores && st.quickScores[it.id] ? Number(st.quickScores[it.id].score) : null))
           if (Number.isFinite(sc)) {
             st.quickWorks[it.id].score = sc
             st.library[name] = { ...(st.library[name] || {}), score: sc, updatedAt: new Date().toISOString() }
@@ -6073,7 +7525,7 @@ function maybeQueueQuickDownload(id, score) {
           markCollected(st, [it.id], { round: QUICK_ROUND })
           if (target) collectionAdd(st, target, [name])
           names.push(name)
-          cardItems.push({ ...it, status: 'saved', cover: 'thumbs/' + it.id + '.jpg', dir: '', round: QUICK_ROUND })
+          cardItems.push({ ...it, score: Number.isFinite(sc) ? sc : null, status: 'saved', cover: 'thumbs/' + it.id + '.jpg', dir: '', round: QUICK_ROUND })
           unit += 1
           collectJobPush(jobId, { pct: pctOf(), steps: jobSteps() })
         }
@@ -6100,6 +7552,22 @@ function maybeQueueQuickDownload(id, score) {
             items: cardItems.map((x) => ({ ...x, round })),
             pushMode: false,
           })
+          /* 卡片的 userScore 读 state.works[round][id].score（gallery.mjs roundDetail）；
+             不写这一笔，从检索建出来的卡片里每件作品都是「未评分」 */
+          st.rounds = st.rounds || {}
+          st.rounds[round] = {
+            ...(st.rounds[round] || {}),
+            note: '从「画廊检索」手动收进来的（先存缩略图，原图等自动下载）',
+            updatedAt: new Date().toISOString(),
+          }
+          st.works = st.works || {}
+          st.works[round] = st.works[round] || {}
+          for (const x of cardItems) {
+            if (x.score === null || x.score === undefined) continue
+            const sn = Number(x.score)
+            if (!Number.isFinite(sn)) continue
+            st.works[round][String(x.id)] = { score: sn, at: new Date().toISOString() }
+          }
         }
         save()
         feedback()
@@ -6203,7 +7671,7 @@ function maybeQueueQuickDownload(id, score) {
         if (round && cardItems.length) {
           writeJson(join(roundDir, 'candidates.json'), {
             createdAt: new Date().toISOString(),
-            preset: cardName || '自己挑的',
+            preset: cardName || '',
             note: '从「画廊检索」手动收进来的',
             items: cardItems,
             pushMode: false,
@@ -6696,10 +8164,39 @@ function maybeQueueQuickDownload(id, score) {
 
       methods: ['GET'],
       handler: () => {
+        libBuilding = false
+        if (!LIB_RES) {
+          /* 进程刚起来：先用上次落盘的那一份顶住首屏，随后同一条后台重算补上新数据 */
+          const hit = libDiskRead()
+          if (hit) {
+            LIB_RES = { seq: LIB_RES_SEQ, key: 'disk', at: 0, payload: hit }
+            if (libBgIdle) {
+              libBgIdle = false
+              try {
+                setImmediate(() => { try { routes['/library'].handler() } catch { /* ignore */ } finally { libBgIdle = true } })
+              } catch { libBgIdle = true }
+            }
+            /* 磁盘缓存那一份可能没有同义表：补上，免得首屏看不到转译备注 */
+            return ok({ ...hit, tagAlias: TAG_ALIAS })
+          }
+        }
+        const seqOk = Boolean(LIB_RES) && LIB_RES.seq === LIB_RES_SEQ
+        const age = seqOk ? Date.now() - LIB_RES.at : Infinity
+        if (seqOk && age < 20000) return ok(LIB_RES.payload)
+        if (seqOk && libBgIdle) {
+          /* 过期只代表「该刷新了」，不代表「不能用了」：上一份立刻交出去，
+             后台再走一趟这个 handler 重算（enrich 近 800 件约 500ms，不该让首屏等）。
+             后台那一趟进到这里时 libBgIdle 已是 false，会落到下面真正重算。 */
+          libBgIdle = false
+          try {
+            setImmediate(() => { try { routes['/library'].handler() } catch { /* ignore */ } finally { libBgIdle = true } })
+          } catch { libBgIdle = true }
+          return ok(LIB_RES.payload)
+        }
         const libKey = LIB_RES_SEQ + '@' + Math.floor(Date.now() / 20000)
-        if (LIB_RES && LIB_RES.key === libKey) return ok(LIB_RES.payload)
+        libBuilding = true
         const st = load()
-        const list = markUgoira(listLibraryCached(pixiv, st, { extraRoot: join(home, 'Download') }))
+        const list = markUgoira(listLibraryCached(pixiv, st, { extraRoot: dlRoot() }))
         const miss = []
         for (const w of list.works || []) {
           applyWorkMeta(st, w)
@@ -6747,7 +8244,9 @@ function maybeQueueQuickDownload(id, score) {
         for (const entry of Object.values(st.works || {})) {
           for (const [id, rec] of Object.entries(entry || {})) {
             const sc = Number(rec?.score)
-            if (!Number.isFinite(sc) || !(sc > 0)) continue
+            /* 0 分是「明确不喜欢」，不是「没评过」：原来 `sc > 0` 把它整条丢掉，
+               作者均分因此系统性偏高（和 libScore 的 0–10 口径也对不上）。 */
+            if (!Number.isFinite(sc) || !(sc >= 0)) continue
             const rm = st.removedWorks?.[String(id)]
             const key = artistOf.get(String(id)) || String(rm?.artistId || rm?.artist || '').trim()
             if (!key) continue
@@ -6764,10 +8263,12 @@ function maybeQueueQuickDownload(id, score) {
           const a = acc[key]
           authorStats[key] = { n: a.n, avg: Math.round((a.sum / a.n) * 10) / 10 }
         }
-        const extra = { followed, followedPrivate, targetTags, authorStats, tagBumpNew: st.config.tagBumpNew !== false, favoriteTags, autoFavoriteTags: autoFavList(st), manualFavoriteTags: manualFavList(st), order: libOrder }
+        const extra = { followed, followedPrivate, targetTags, tagAlias: TAG_ALIAS, authorStats, tagBumpNew: st.config.tagBumpNew !== false, favoriteTags, autoFavoriteTags: autoFavList(st), manualFavoriteTags: manualFavList(st), order: libOrder }
         const netFail = dlNetFail.at ? { at: dlNetFail.at, msg: dlNetFail.msg, skipped: dlNetFail.skipped } : null
         const payload = queued ? { ...list, ...extra, autoQueued: queued, netFail } : { ...list, ...extra, netFail }
-        LIB_RES = { key: libKey, at: Date.now(), payload }
+        libBuilding = false
+        LIB_RES = { seq: LIB_RES_SEQ, key: libKey, at: Date.now(), payload }
+        try { setTimeout(() => libDiskWrite(payload), 15000) } catch { /* ignore */ }
         return ok(payload)
       },
     },
@@ -6776,7 +8277,7 @@ function maybeQueueQuickDownload(id, score) {
       methods: ['POST'],
       handler: async () => {
         const st = load()
-        const list = markUgoira(listLibraryCached(pixiv, st, { extraRoot: join(home, 'Download') }))
+        const list = markUgoira(listLibraryCached(pixiv, st, { extraRoot: dlRoot() }))
         const works = list.works || []
         const tdir = join(home, 'thumbs-lib')
         try { mkdirSync(tdir, { recursive: true }) } catch { /* ignore */ }
@@ -6825,7 +8326,7 @@ function maybeQueueQuickDownload(id, score) {
         const limit = Math.max(1, Math.min(80, Number(body?.limit) || 24))
         let targets = Array.isArray(body?.ids) ? body.ids.map((x) => String(x || '')).filter(Boolean) : null
         if (!targets) {
-          const lib = listLibraryCached(pixiv, st, { extraRoot: join(home, 'Download') })
+          const lib = listLibraryCached(pixiv, st, { extraRoot: dlRoot() })
           targets = (lib.works || [])
             .filter((w) => w.id && !st.workMarks?.[String(w.id)])
             .map((w) => String(w.id))
@@ -6984,6 +8485,69 @@ function maybeQueueQuickDownload(id, score) {
       },
     },
 
+    /** 卡片完成账本：查（前端回来时拿名单、倒数起点、触发件数） */
+    '/card-dl/state': {
+      methods: ['GET', 'POST'],
+      handler: () => {
+        const st = load()
+        return ok({ delayMs: CARD_DL_DELAY_MS, cards: cardDlSummary(st), rounds: Object.keys(cardDlOf(st)) })
+      },
+    },
+
+    /** 回到主界面时调用：给这张卡的账本打上倒数起点（已 armed 的不覆盖） */
+    '/card-dl/arm': {
+      methods: ['POST'],
+      handler: (q, body) => {
+        const round = String(body?.round || '').trim()
+        if (!round) return bad(400, '缺少 round')
+        const st = load()
+        const ent = cardDlOf(st)[round]
+        if (!ent) return ok({ round, armed: false, fireAt: 0, count: 0 })
+        const now = Date.now()
+        if (!ent.armed) {
+          /* 还没评完：只回名单，不起倒数 */
+          return ok({ round, armed: false, fireAt: 0, count: cardDlEligible(st, round).length })
+        }
+        if (!Number(ent.fireAt || 0)) {
+          ent.fireAt = now + CARD_DL_DELAY_MS
+          ent.armedAt = ent.armedAt || now
+          cardDlSet(st, round, ent)
+          save()
+        }
+        return ok({ round, armed: true, fireAt: Number(ent.fireAt), count: cardDlEligible(st, round).length, ids: cardDlEligible(st, round) })
+      },
+    },
+
+    /** 倒数到点（或用户点「立刻下载」）：把名单里仍达标的作品交给下载队列 */
+    '/card-dl/flush': {
+      methods: ['POST'],
+      handler: async (q, body) => {
+        const round = String(body?.round || '').trim()
+        const st = load()
+        const rounds = round ? [round] : Object.keys(cardDlOf(st))
+        let queued = 0
+        const detail = {}
+        for (const r of rounds) {
+          const ids = cardDlEligible(st, r)
+          detail[r] = ids.length
+          if (!ids.length) { cardDlSet(st, r, null); continue }
+          try {
+            const rd = loadRound(pixiv, r)
+            const items = Array.isArray(rd.items) ? rd.items : []
+            const batch = ids.map((id) => {
+              const it = items.find((x) => String(x.id) === id)
+              return { id: String(id), kind: 'original', round: r, roundAt: it?.addedAt || String(r) }
+            })
+            queued += dqEnqueue(batch)
+            void dqRun()
+          } catch (e) { log('卡片完成下载入队失败：' + (e?.message ?? e)) }
+          cardDlSet(st, r, null)
+        }
+        save()
+        return ok({ queued, detail, dq: dqSnapshot() })
+      },
+    },
+
     /** 标记/取消 AI 作品；标记不自动入库，评分后才进「已收录的 AI 作品」 */
     '/ai/mark': {
       methods: ['POST'],
@@ -6997,7 +8561,7 @@ function maybeQueueQuickDownload(id, score) {
         else delete state.aiWorks[id]
         save()
         try { resetLibAll() } catch { /* ignore */ }
-        const lib = listLibraryCached(pixiv, state)
+        const lib = listLibraryCached(pixiv, state, { extraRoot: dlRoot() })
         return ok({ id, ai: on, aiCount: lib.collections.find((c) => c.name === AI_COLLECTION)?.count || 0 })
       },
     },
@@ -7010,6 +8574,9 @@ function maybeQueueQuickDownload(id, score) {
         if (!round || !id) return bad(400, '缺少 round/id')
         const score = scoreBody(body?.score)
         const state = load()
+        /* 评分前还剩几件没评：用来判断「是不是这一次才把卡片评完」 */
+        let leftBefore = 0
+        try { leftBefore = cardUnratedLeft(state, round) } catch { leftBefore = 0 }
         state.works[round] = state.works[round] || {}
         state.works[round][id] = { ...(state.works[round][id] || {}), score, note: String(body?.note || ''), updatedAt: new Date().toISOString() }
         let added = false
@@ -7047,19 +8614,36 @@ function maybeQueueQuickDownload(id, score) {
         } catch (e) { log('动态标签结算失败：' + (e?.message ?? e)) }
         save()
         feedback()
-        // 「评分达标自动下载」：入库（打分）后如果分数够高，后台把它交给刷Pixiv 落盘
-        let autoQueued = false
+        /* 「评分达标自动下载」改为卡片评完后才触发：这里只记账，不排队。
+           全部评完（或删除）后 armed，前端回到主界面时再倒数 15 秒。 */
         const minScore = Number(state.config.autoDownloadMinScore ?? 9)
-        if (score !== null && state.config.autoDownload && score >= minScore) {
-          if (!isDownloaded(id)) {
-            autoQueued = true
-            setTimeout(() => {
-              autoDownloadRoundWork(round, String(id))
-                .catch((e) => log(`自动下载 ${id} 失败：${e?.message ?? e}`))
-            }, 10)
+        const ent = cardDlOf(state)[round] || { ids: [], armed: false, fireAt: 0, armedAt: 0 }
+        const idSet = new Set((ent.ids || []).map(String))
+        if (score !== null && score >= minScore && !isDownloaded(id)) idSet.add(String(id))
+        else idSet.delete(String(id))
+        const left = cardUnratedLeft(state, round)
+        const armed = left === 0
+        cardDlSet(state, round, {
+          ids: [...idSet],
+          armed,
+          armedAt: armed ? (ent.armed ? Number(ent.armedAt || 0) : Date.now()) : 0,
+          fireAt: armed ? Number(ent.fireAt || 0) : 0,
+          at: Date.now(),
+        })
+        const autoQueued = false
+        /* 这张卡第一次评完时，把当时的季节定格下来：以后换季、改分都不再变。
+           主人要的是「冬季打分的 10.0 卡片一直显示冬季样式」。 */
+        if (armed && leftBefore > 0) {
+          state.rounds = state.rounds || {}
+          const rc = state.rounds[round] || {}
+          if (!rc.doneSeason) {
+            rc.doneSeason = seasonOfDate(new Date().toISOString())
+            rc.doneAt = new Date().toISOString()
+            state.rounds[round] = rc
+            save()
           }
         }
-        return ok({ round, id, score, added, autoDownload: autoQueued, autoSocial: autoSocialIfNeeded(id, score, round) })
+        return ok({ round, id, score, added, autoDownload: autoQueued, autoSocial: autoSocialIfNeeded(id, score, round), cardLeft: left, cardArmed: armed, doneSeason: (state.rounds?.[round]?.doneSeason) || '' })
       },
     },
 
@@ -7078,16 +8662,33 @@ function maybeQueueQuickDownload(id, score) {
         }
         if (!name) return bad(400, '缺少 name（这件还没进作品库？先「收进来」再打分）')
         state.library[name] = { ...(state.library[name] || {}), score, note: String(body?.note || ''), updatedAt: new Date().toISOString() }
+        /* 作品库里「先收录缩略图」的 quick 作品，userScore 只认 quickWorks / quickScores（gallery.mjs 的 listLibrary）。
+           这里不同步回写，从检索收进来再打分就永远显示未评分 */
+        {
+          const widR = String((/_([0-9]{4,})$/.exec(name) || [])[1] || (body?.id ? String(body.id).replace(/\D/g, '') : ''))
+          if (widR) {
+            state.quickScores = state.quickScores || {}
+            const qw = state.quickWorks ? state.quickWorks[widR] : null
+            if (score === null) {
+              if (qw) { const cp = { ...qw }; delete cp.score; state.quickWorks[widR] = cp }
+              delete state.quickScores[widR]
+            } else if (qw) {
+              state.quickWorks[widR] = { ...qw, score }
+              state.quickScores[widR] = { score, at: new Date().toISOString() }
+            }
+          }
+        }
         save()
         // 作品库的目录名末尾带 `_<id>`，有的话也能触发「评分达标自动点赞/收藏」
         const m = /_(\d{4,})$/.exec(name)
         const autoSocial = m ? autoSocialIfNeeded(m[1], score) : false
-        /* 作品库打分同样触发自动下载 —— 之前只有轮次卡片会下，用户在库里打 10 分一直没反应 */
+        /* 作品库里直接打分：不再立刻下原图（改成走「卡片评完才触发」那条规则，
+           库里单独打分的作品由 /card-dl/flush 统一处理）。 */
         let autoDownload = false
         try {
           const cf = state.config || {}
           const min = Number(cf.autoDownloadMinScore ?? 9)
-          if (m && cf.autoDownload !== false && Number.isFinite(score) && score >= min && !isDownloaded(m[1])) {
+          if (false && m && cf.autoDownload !== false && Number.isFinite(score) && score >= min && !isDownloaded(m[1])) {
             autoDownload = true
             const wid = m[1]
             setTimeout(async () => {
@@ -7437,7 +9038,7 @@ function maybeQueueQuickDownload(id, score) {
       methods: ['POST'],
       handler: async (q, body) => {
         const st = load()
-        const list = listLibraryCached(pixiv, st, { extraRoot: join(home, 'Download') })
+        const list = listLibraryCached(pixiv, st, { extraRoot: dlRoot() })
         const ids = Array.isArray(body?.ids) && body.ids.length
           ? body.ids
           : (list.works || []).filter((w) => w.id && (missingTitle(w) || !Array.isArray(st.workMeta?.[String(w.id)]?.tags))).map((w) => String(w.id))
@@ -7844,6 +9445,7 @@ function maybeQueueQuickDownload(id, score) {
           rule: body?.rule,
           note: body?.note,
           color: body?.color,
+          rainbow: body?.rainbow,
           star: body?.star,
         })
         if (r.ok) save()
@@ -8276,7 +9878,133 @@ process.exit(0);
       },
     },
 
+    /* 下载目录搬家：状态 / 开始 / 续搬 / 中止 */
+    /** 下载地址有效性：绝对路径 + 父目录已存在（插件不会自建文件夹） */
+    /** 临时诊断：/lib-file 404 卡在哪一步（查完就删） */
+    '/lib-file/debug': {
+      methods: ['POST'],
+      handler: (q, body) => {
+        const name = safeName(body?.name || '', 110)
+        const file = safeFile(body?.file || '')
+        const dir = resolveWorkDir(name)
+        const f = dir ? join(dir, file) : ''
+        return ok({
+          name, file, dir, f,
+          dirExists: dir ? existsSync(dir) : false,
+          fileExists: f ? existsSync(f) : false,
+          inside: dir && f ? isInside(dir, f) : false,
+          allwork: allworkOf(pixiv),
+          dlRoot: galleryDownloadRoot(),
+          home,
+          pixiv,
+        })
+      },
+    },
+
+    '/dlroot/check': {
+      methods: ['POST'],
+      handler: (q, body) => {
+        const raw = String(body?.path || '').trim()
+        if (!raw) return ok({ ok: true, empty: true })
+        if (!/^[a-z]:[\\/]/i.test(raw) && !/^\\\\/.test(raw)) {
+          return ok({ ok: false, reason: '要写完整路径（例：D:\\作品）' })
+        }
+        const v = resolve(raw)
+        try {
+          if (existsSync(v)) return ok({ ok: true, path: v, exists: true })
+          const parent = dirname(v)
+          if (existsSync(parent)) return ok({ ok: true, path: v, exists: false, parent })
+          return ok({ ok: false, path: v, reason: '这个目录不存在，上级目录也不存在' })
+        } catch (e) {
+          return ok({ ok: false, reason: '路径检查出错：' + String(e?.message ?? e) })
+        }
+      },
+    },
+
+    '/migrate/status': {
+      methods: ['GET'],
+      handler: () => {
+        const cfg = load()
+        const cur = String(cfg.config.downloadRoot || '')
+        return ok({
+          ok: true,
+          busy: MIG_BUSY,
+          migrate: MIG ? {
+            ...MIG,
+            pct: (() => {
+              const m = MIG
+              if (m.phase === 'done') return 100
+              const byBytes = Number(m.totalBytes) > 0 ? (Number(m.doneBytes) || 0) / Number(m.totalBytes) * 100 : 0
+              const byFiles = Number(m.total) > 0 ? (Number(m.doneFiles) || 0) / Number(m.total) * 100 : 0
+              /* 有字节信息就走字节口径（大文件不会骗人），没有就退回文件数 */
+              const v = Number(m.totalBytes) > 0 ? byBytes : byFiles
+              return Math.max(0, Math.min(100, Math.round(v)))
+            })(),
+          } : null,
+          pending: (() => {
+            const p = MIG_PENDING
+            if (!p || !p.from || !p.to) return null
+            if (!existsSync(p.from)) return null
+            return p
+          })(),
+          defaultRoot: guessRoot(home, ''),
+          downloadRoot: cur,
+          resolvedRoot: guessRoot(home, cur),
+        })
+      },
+    },
+
+    '/migrate/start': {
+      methods: ['POST'],
+      handler: (q, body) => {
+        const from = String(body?.from || '').trim()
+        const to = String(body?.to || '').trim()
+        if (!from || !to) return bad(400, '缺少源目录或目标目录')
+        const r = startMigrate(from, to)
+        if (r.ok) {
+          MIG_PENDING = null
+          try { writeFileSync(join(home, 'migrate-pending.json'), 'null', 'utf8') } catch { /* ignore */ }
+        }
+        return r.ok ? ok(r) : bad(400, r.reason || '起不来')
+      },
+    },
+
+    '/migrate/resume': {
+      methods: ['POST'],
+      handler: () => {
+        if (!MIG) return bad(404, '没有可续搬的记录')
+        if (MIG.phase === 'run' && MIG_BUSY) return ok({ ok: true, busy: true, migrate: MIG })
+        MIG.phase = 'run'
+        MIG.error = ''
+        migSave()
+        void migRun((tx) => log('搬家续搬：' + tx)).catch((e) => log('搬家续搬失败：' + String(e?.message ?? e)))
+        return ok({ ok: true, migrate: MIG })
+      },
+    },
+
+    '/migrate/cancel': {
+      methods: ['POST'],
+      handler: () => {
+        if (!MIG) return ok({ ok: true })
+        MIG.phase = 'paused'
+        MIG.updatedAt = new Date().toISOString()
+        migSave()
+        return ok({ ok: true, migrate: MIG })
+      },
+    },
+
+    '/migrate/forget': {
+      methods: ['POST'],
+      handler: () => {
+        if (MIG_BUSY) return bad(409, '正在搬，先中止')
+        MIG = null
+        migSave()
+        return ok({ ok: true })
+      },
+    },
+
     '/open': {
+
       methods: ['POST'],
       handler: (q, body) => {
         const what = String(body?.what || '').trim()
@@ -8389,16 +10117,28 @@ export function apply(ctx) {
 
   const home = galleryHome(ctx)
   const pixiv = pixivHome(ctx)
+  /* 这里原来是「读整个 200KB 文件 → 拼一行 → 整块写回」，每写一行日志就是 O(文件大小) 的同步 IO。
+     下载/评分循环里一秒钟能写十几行，等于每一行都在重写 200KB。改成追加，只有超过上限时才轮转一次。 */
+  let logBytes = -1
   const log = (m) => {
     try {
       const line = `[${new Date().toISOString()}] ${m}\n`
       const file = join(home, 'gallery.log')
-      const old = existsSync(file) ? readText(file) : ''
-      writeText(file, (old + line).slice(-200_000))
+      if (logBytes < 0) {
+        try { logBytes = statSync(file).size } catch { logBytes = 0 }
+      }
+      appendFileSync(file, line)
+      logBytes += line.length
+      if (logBytes > 200_000) {
+        writeText(file, readText(file).slice(-100_000))
+        logBytes = 100_000
+      }
     } catch { /* ignore */ }
     try { ctx.logger?.('pixiv-gallery')?.info?.(m) } catch { /* ignore */ }
   }
 
+  /* 所有 pixiv / 更新请求统一读取刷Pixiv 的代理配置；直连与环境/系统代理仍作回退 */
+  setProxyProvider(() => readJson(join(pixiv, 'config.json'), {})?.proxyUrl || '')
   /* 图片直连兜底真被用上时写一行日志（net.mjs 内部 5 分钟节流） */
   try { setDirectImageLogger((m) => log(String(m))) } catch { /* ignore */ }
   /* 激活时按配置同步开关（默认开） */
@@ -8484,6 +10224,11 @@ export function apply(ctx) {
   const disposers = []
   const stopTimers = []
   const reloadCtl = { reloading: false, quiesce: null, schedule: null }
+  /* 下载根口径（activate 作用域版，给 makeApi 外的定时任务用）：跟设置走，空则回退画廊家目录 Download */
+  const dlRootOuter = () => {
+    const c = String((stateRef.state?.config || {}).downloadRoot || '').trim()
+    return c ? resolve(c) : join(home, 'Download')
+  }
   const api = makeApi({ ctx, log, stateRef, reloadCtl })
 
   // 自动读取账号偏好（按天/月间隔）；只读 Pixiv，结果写本工作区
@@ -8509,7 +10254,7 @@ export function apply(ctx) {
       try {
         const st = stateRef.state
         if (!st) return
-        const list = listLibraryCached(pixiv, st, { extraRoot: join(home, 'Download') })
+        const list = listLibraryCached(pixiv, st, { extraRoot: dlRootOuter() })
         /* 2026-11-07 主人：这个 15 分钟的 tick 顺便把「已达自动下载门槛、还没落盘」的作品补下（每次最多 6 件，
            queueAutoDownload 自带 reloading 互斥、网络失败暂停 10 分钟）。界面备注写的就是这一次。
            放在「有没有元数据要补」的早退之前，否则库里信息一全就再也不跑了。 */
@@ -8652,6 +10397,19 @@ export function apply(ctx) {
       })
       disposers.push(dispose)
       log(`webServer 前缀路由已挂载 ${LEGACY_PREFIX}`)
+      /* 首屏预热：进程刚起来时，/config 与 /library 的第一次调用要现场扫库（实测冷启 0.57s / 0.16s，
+         热缓存 0.06s / 0.02s）。挂载后安静地把这几份缓存填好，用户点开界面时直接命中热缓存。
+         必须等够 6 秒再开始：扫库是同步重活，和用户刚打开界面的请求撞上会排队，
+         首屏反而比不预热更慢（实测撞车时 /config 1.3s、/library 1.0s）。 */
+      const warmTimer = setTimeout(() => {
+        void (async () => {
+          for (const p of ['/config', '/library', '/rounds', '/status']) {
+            try { await api.handle('GET', p, new URLSearchParams(), null) } catch { /* ignore */ }
+          }
+        })()
+      }, 6000)
+      try { warmTimer.unref?.() } catch { /* ignore */ }
+      disposers.push(() => { try { clearTimeout(warmTimer) } catch { /* ignore */ } })
     } catch (e) {
       log(`注册 webServer 路由失败：${e?.message ?? e}`)
     }
