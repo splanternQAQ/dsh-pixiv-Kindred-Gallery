@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
 
     /* 这一份前端是哪个版本：跟 /status 回的 version 一比就知道界面是不是旧的。
        插件的前端 bundle 只在启动/刷新时从磁盘取，所以旧的那份里没有新代码，只能整页重取。 */
-    const CLIENT_BUILD = '1.8.1'
+    const CLIENT_BUILD = '1.8.2'
     /* 壁纸轮「每轮软收藏」的当前值：模块级持有，跑一轮时直接塞进 preset，
        不依赖它和 runOnce 是不是同一个组件作用域。 */
     const PG_WALL_BM = { v: 1500 }

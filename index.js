@@ -208,7 +208,7 @@ const MAX_BODY = 1024 * 1024
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const WORK_CONCURRENCY = Math.max(1, Number(process.env.PIXIV_GALLERY_WORK_CONCURRENCY) || 3)
 
-const GALLERY_VERSION = '1.8.1'
+const GALLERY_VERSION = '1.8.2'
 const GALLERY_REPO = 'https://github.com/splanternQAQ/dsh-pixiv-Kindred-Gallery'
 /* 本次 DSH 启动的身份：前端拿它判断「检索对话要不要清」（换进程＝算一次新的 DSH） */
 const BOOT_ID = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7)
@@ -4913,7 +4913,12 @@ function maybeQueueQuickDownload(id, score) {
           }
         }
         if (Array.isArray(body.presets)) {
-          state.config.presets = body.presets.map((p) => ({
+          /* v1.8.2 修复（2026-12-13 报错报告）：这行原来直接写 state.config.presets = …，
+             下面的合并逻辑引用 nextPresets 却从未定义 → 每次保存必抛 ReferenceError，
+             整次 POST /config 的所有字段都被丢弃（改了设置全不生效）。
+             改成先落 nextPresets（前端带来的新列表），state.config.presets 保持旧值，
+             4953 行的 curPresets 才是真正的「磁盘旧列表」，合并语义恢复正确。 */
+          const nextPresets = body.presets.map((p) => ({
             id: String(p?.id || '').slice(0, 40) || `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`,
             name: String(p?.name || '未命名预设').slice(0, 60),
             favoriteTags: Array.isArray(p?.favoriteTags) ? p.favoriteTags.map((x) => String(x)).slice(0, 80) : [],

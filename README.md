@@ -4,7 +4,7 @@
 
 **给 DeepSeek Harness 的本地画廊：跑一轮 → 打分 → 收进作品库 → 学你的口味**
 
-![version](https://img.shields.io/badge/version-1.8.1-ff69b4?style=flat-square)
+![version](https://img.shields.io/badge/version-1.8.2-ff69b4?style=flat-square)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078d4?style=flat-square)
 ![dsh](https://img.shields.io/badge/DSH-0.2.x-4d6bfe?style=flat-square)
 ![license](https://img.shields.io/badge/license-MIT-green?style=flat-square)
@@ -331,6 +331,13 @@ https://www.bilibili.com/video/BV19YWn6CEur
 ---
 
 ## 更新日志（倒序）
+
+### v1.8.2 · 2026-12-14 01:36:00
+
+**修复（设置无法保存，v1.8.0 起的回归）**
+- 修复 `POST /config` 必抛 `ReferenceError: nextPresets is not defined`：presets 合并逻辑引用了从未定义的变量，且抛在落盘之前——每一次保存的所有字段（视觉后端、口味预设、运行参数、阈值……）全部丢弃，`gallery.json` 不会再更新；界面只在设置页角落显示「自动保存失败」，其余毫无征兆（2026-12-13 报错报告）。
+- 事故溯源：12-11 「账号预设不被整包回写冲掉」补丁只把引用写进了代码，定义行忘改名，随 v1.8.0 进仓；`node --check` 查不出运行时错误，两轮发布都没拦住。
+- 合并语义同步恢复：旧列表不再被提前覆盖，「24 小时内账号分析预设不丢、手动删除仍生效、同 id 不重彿」九项冒烟全部通过。
 
 ### v1.8.1 · 2026-12-13 15:12:00
 
