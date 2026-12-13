@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
 
     /* 这一份前端是哪个版本：跟 /status 回的 version 一比就知道界面是不是旧的。
        插件的前端 bundle 只在启动/刷新时从磁盘取，所以旧的那份里没有新代码，只能整页重取。 */
-    const CLIENT_BUILD = '1.8.0'
+    const CLIENT_BUILD = '1.8.1'
     /* 壁纸轮「每轮软收藏」的当前值：模块级持有，跑一轮时直接塞进 preset，
        不依赖它和 runOnce 是不是同一个组件作用域。 */
     const PG_WALL_BM = { v: 1500 }
@@ -918,95 +918,101 @@ pgDialogKeys()
     }
 
     /* ── 首次跑一轮前：确认下载目录在哪 ─────────────────────────────
-       下载目录只放缩略图和原图；插件本体、配置、备份仍留 C 盘那个工作区。 */
+       下载目录只放缩略图和原图；插件本体、配置、备份仍留 C 盘那个工作区。
+       反馈 2026-12-13：不再摆「用默认 / 指定」两张卡片，就两颗键 ——
+       「先不管」+「确认地址」；地址可以直接改，改好（校验通过）确认键才亮。
+       反馈 2026-12-13（二）：盘符行撤掉（新用户默认地址本来就是对的，换盘去设置页）；
+       背景图放大占大半张卡，文字沉底，遮罩只留底部一条。
+       插画：「天空の花の都》（莉莉白），画师 ばくP，底图走 /dlintro-bg。 */
     function DownloadRootIntro({ theme = '', defaultRoot = '', currentRoot = '', onDone, onClose }) {
-      const [custom, setCustom] = React.useState(false)
-      const [drive, setDrive] = React.useState('')
-      const [drives, setDrives] = React.useState([])
-      const [picked, setPicked] = React.useState('')
+      const [picked, setPicked] = React.useState(String(currentRoot || defaultRoot || ''))
       const [busy, setBusy] = React.useState(false)
-      const [err, setErr] = React.useState('')
-      /* 换盘只换盘符，后缀沿用画廊默认那条 —— 不让主人自己拼路径 */
-      const suffixOf = (p) => {
-        const t = String(p || '')
-        const hit = /^[A-Za-z]:([\s\S]*)$/.exec(t)
-        return hit && hit[1] ? hit[1] : '\\Download'
-      }
-      const suffix = suffixOf(defaultRoot || currentRoot)
+      const [err, setErr] = React.useState('')        // 校验没过的原因，写在状态行里
+      const [subErr, setSubErr] = React.useState('')  // 点确认那一下失败的报错，走红框
+      const [rootOk, setRootOk] = React.useState(false)  // 校验没过之前「确认地址」不亮
+      const [checking, setChecking] = React.useState(false)
       const isDefault = (p) => String(p || '').toLowerCase() === String(defaultRoot || '').toLowerCase()
-      const loadDrives = async () => {
-        try {
-          const r = await api('/dirs')
-          const ds = (r && r.entries ? r.entries : []).filter((e) => /^[A-Za-z]:\\$/.test(String(e.path || '')))
-          setDrives(ds)
-          if (ds.length) { setDrive(String(ds[0].path || '').replace(/\\$/, '')) }
-        } catch (e) { setErr(String(e?.message ?? e)) }
-      }
+      /* 地址校验：防抖跑 /dlroot/check（绝对路径 + 目录或上级已存在）；后发先至，只认最新一次 */
+      const checkSeq = React.useRef(0)
+      React.useEffect(() => {
+        const my = ++checkSeq.current
+        setChecking(true)
+        const t = setTimeout(async () => {
+          try {
+            const r = await api('/dlroot/check', { path: String(picked || '').trim() })
+            if (my !== checkSeq.current) return
+            const ok = Boolean(r && r.ok)
+            setRootOk(ok)
+            setErr(ok ? '' : String((r && r.reason) || '这个地址用不了'))
+          } catch (e) {
+            if (my !== checkSeq.current) return
+            setRootOk(false)
+            setErr(String(e?.message ?? e))
+          } finally {
+            if (my === checkSeq.current) setChecking(false)
+          }
+        }, 380)
+        return () => { clearTimeout(t); setChecking(false) }
+      }, [picked])
       const confirm = async (path) => {
-        const p = String(path || '').trim()
-        setBusy(true); setErr('')
+        const p = String(path || '').trim() || String(defaultRoot || '')
+        setBusy(true); setSubErr('')
         try {
+          /* 落盘前再验一遍：防刚改了字防抖还没跑完就点确认，把坏地址写进去 */
+          const r = await api('/dlroot/check', { path: p })
+          if (r && r.ok === false) { setRootOk(false); setErr(String(r.reason || '这个地址用不了')); return }
           await api('/config', { downloadRoot: isDefault(p) ? '' : p, downloadRootConfirmed: true })
           onDone(isDefault(p) ? String(defaultRoot || '') : p)
-        } catch (e) { setErr(String(e?.message ?? e)) } finally { setBusy(false) }
+        } catch (e) { setSubErr(String(e?.message ?? e)) } finally { setBusy(false) }
       }
-      React.useEffect(() => { if (custom && !drives.length) void loadDrives() }, [custom])
-
-      const driveRow = (drives || []).map((d) => {
-        const letter = String(d.path || '').replace(/\\$/, '')
-        return h('button', {
-          key: d.path, 'data-pg-drivebtn': '', 'data-on': letter === drive ? '' : undefined, type: 'button',
-          onClick: () => { setDrive(letter); setPicked(letter + suffix); setErr('') },
-        }, letter)
-      })
-      const defaultRow = h('div', { 'data-pg-dlintro-defrow': '' },
-        (!picked || isDefault(picked))
-          ? h('button', {
-            'data-pg-btn': '', type: 'button',
-            onClick: () => { setPicked(String(defaultRoot || '')); setErr('') },
-          }, '用默认地址')
-          : null,
-        h('span', { 'data-pg-dlintro-defnote': '' }, '默认地址：' + String(defaultRoot || currentRoot || '—')))
-      const customBox = custom ? h('div', { 'data-pg-dlintro-custom': '' },
-        h('div', { 'data-pg-dlintro-caplab': '' }, '选一个盘（后缀自动跟画廊默认一致，不用手填）'),
-        h('div', { 'data-pg-dlintro-drives': '' }, driveRow),
-        h('div', { 'data-pg-dlintro-preview': '' },
-          h('span', { 'data-pg-dlintro-previewlab': '' }, '会存到'),
-          h('code', {}, picked || (drive ? drive + suffix : '先选一个盘'))),
-        defaultRow,
-        h('div', { 'data-pg-dlbig-foot': '' },
-          h('button', { 'data-pg-btn': '', type: 'button', onClick: () => { setCustom(false); setPicked('') } }, '返回'),
-          h('button', {
-            'data-pg-btn': '', 'data-primary': '', type: 'button', disabled: busy || !picked,
-            onClick: () => void confirm(picked),
-          }, busy ? '设置中…' : '就放这里，开始跑'))) : null
+      const okLine = String(picked || '').trim()
+        ? '✓ 地址能用，点「确认地址」就开跑'
+        : ('✓ 留空 = 用画廊默认地址（' + String(defaultRoot || '—') + '）')
+      const stateLine = checking
+        ? h('div', { 'data-pg-dlintro-state': '' }, '正在检查这个地址能不能用…')
+        : rootOk
+          ? h('div', { 'data-pg-dlintro-state': '', 'data-ok': '' }, okLine)
+          : h('div', { 'data-pg-dlintro-state': '', 'data-bad': '' }, '✗ ' + (err || '这个地址用不了') + '（插件不会自建文件夹，换一个已经存在的目录）')
 
       return h('div', { 'data-pg-modal': '', 'data-pg-dlintro': '', 'data-pg-theme': theme, style: { zIndex: 446 } },
         h('div', {
           'data-pg-sheet': '', 'data-pg-dlbig': '', 'data-pg-dlbig-sheet': '',
           style: { width: 'min(760px, 95vw)' }, onClick: (e) => e.stopPropagation(),
         },
-        h('div', { 'data-pg-dlbig-hero': '' },
+        h('div', { 'data-pg-dlbig-hero': '', 'data-pg-dlbig-art': '' },
+          h('div', { 'data-pg-dlbig-artimg': '', style: { backgroundImage: 'url(' + BASE + '/dlintro-bg)', backgroundSize: 'cover', backgroundPosition: 'center 36%', backgroundRepeat: 'no-repeat' } }),
+          h('a', {
+            'data-pg-dlbig-artist': '', href: 'https://www.pixiv.net/artworks/82271708',
+            target: '_blank', rel: 'noreferrer',
+            title: '画师：ばくP（pixiv 作品「天空の花の都」）',
+          }, '画师名称：ばくP'),
           h('div', { 'data-pg-dlbig-badge': '' }, '开跑之前'),
           h('div', { 'data-pg-dlbig-title': '' }, '作品放哪个盘？'),
           h('div', { 'data-pg-dlbig-sub': '' }, '下载目录只存缩略图和原图。插件本体、评分、备份仍留在 C 盘的工作区，不会跟着走。')),
         h('div', { 'data-pg-dlintro-now': '' },
-          h('span', { 'data-pg-dlintro-nowlab': '' }, '现在的下载目录'),
-          h('code', { 'data-pg-dlintro-nowpath': '' }, String(currentRoot || defaultRoot || '—'))),
-        h('div', { 'data-pg-dlintro-opts': '' },
-          h('button', {
-            'data-pg-dlbtn': '', 'data-primary': '', type: 'button', disabled: busy,
-            onClick: () => void confirm(String(defaultRoot || '')),
-          }, h('b', {}, '用默认目录（C 盘）'), h('i', {}, '什么都不用改，直接开跑')),
-          h('button', {
-            'data-pg-pickbtn': '', type: 'button', disabled: busy,
-            onClick: () => { setCustom(true); setPicked('') },
-          }, h('b', {}, '指定下载目录'), h('i', {}, 'C 盘快满就选这个，可以换到别的盘'))),
-        customBox,
-        err ? h('div', { 'data-pg-dlbig-err': '' }, err) : null,
-        h('div', { 'data-pg-dlintro-note': '' }, '换到别的盘以后，旧目录里的作品会自动搬过去；中途关掉 DSH 也不会丢，下次打开会问你还要不要接着搬。'),
+          h('span', { 'data-pg-dlintro-nowlab': '' }, '下载目录'),
+          h('input', {
+            'data-pg-dlintro-path': '', type: 'text', value: picked, spellCheck: false,
+            placeholder: String(defaultRoot || '留空 = 用画廊默认的下载目录'),
+            title: '路径可以直接改；插件不会自建文件夹，换一个已经存在的目录',
+            onChange: (e) => { setPicked(e.target.value) },
+          }),
+          !isDefault(picked) ? h('button', {
+            'data-pg-btn': '', type: 'button', disabled: busy,
+            title: '点一下填回画廊默认的下载目录：' + String(defaultRoot || ''),
+            onClick: () => { setPicked(String(defaultRoot || '')); setErr('') },
+          }, '用默认地址') : null),
+        stateLine,
+        subErr ? h('div', { 'data-pg-dlbig-err': '' }, subErr) : null,
+        h('div', { 'data-pg-dlintro-note': '' }, '换到别的盘以后，设置页里可以把旧作品一键搬过去；搬运中途关掉 DSH 也不会丢，下次打开会问你要不要接着搬。'),
         h('div', { 'data-pg-dlbig-foot': '' },
-          h('button', { 'data-pg-btn': '', type: 'button', disabled: busy, onClick: onClose }, '先不管，下次再说'))))
+          h('button', { 'data-pg-btn': '', type: 'button', disabled: busy, onClick: onClose }, '先不管，下次再说'),
+          h('button', {
+            'data-pg-btn': '', 'data-primary': '', 'data-pg-dlconfirm': '', type: 'button',
+            disabled: busy || !rootOk, 'data-ready': rootOk && !busy ? '' : undefined,
+            title: rootOk ? '就用这个地址，接着开跑' : '地址还没改好：' + (err || '先填一个能用的目录'),
+            onClick: () => void confirm(picked),
+          }, busy ? '设置中…' : '确认地址'))))
     }
 
     /* ── 选完目录后问：要不要在下面新建 dsh-pixiv-Kindred-Gallery ────────
@@ -4166,6 +4172,26 @@ html[data-pg-lib-scrolling] [data-pg-lib-card][data-pg-rainbow]::after{display:n
 [data-pg-dlintro-defrow]{display:flex;align-items:center;gap:var(--pg-gap-5);flex-wrap:wrap;margin-top:10px;}
 [data-pg-dlintro-defnote]{font-size:var(--pg-fs-3);line-height:1.7;color:#94a3b8;word-break:break-all;}
 [data-pg-dlintro-note]{padding:14px 26px 0;font-size:var(--pg-fs-4);line-height:1.8;color:#fcd34d;}
+/* 首次引导 2026-12-13 改版（反馈：就「先不管」+「确认地址」两个选项，地址改好确认键才亮） */
+[data-pg-dlintro-path]{flex:1 1 300px;min-width:180px;font-size:var(--pg-fs-4);line-height:1.6;padding:7px 10px;border-radius:var(--pg-r-4);background:rgba(127,127,127,.10);border:1px solid rgba(127,127,127,.22);color:#e6eef9;word-break:break-all;font-family:var(--dsw-font-mono,ui-monospace,Consolas,monospace);transition:border-color .16s,background .16s;}
+[data-pg-dlintro-path]:focus{outline:none;border-color:rgba(56,189,248,.55);background:rgba(56,189,248,.08);}
+[data-pg-dlintro-state]{margin:10px 26px 0;font-size:var(--pg-fs-3);line-height:1.7;color:#94a3b8;}
+[data-pg-dlintro-state][data-ok]{color:#86efac;font-weight:700;}
+[data-pg-dlintro-state][data-bad]{color:#fca5a5;font-weight:700;}
+[data-pg-dlconfirm][data-ready]{animation:pg-dlconfirm-on .9s ease-out 1;}
+/* 熄灯态：光降透明度不够蹬实，再压一层去饱和，暗/浅主题下都一眼是“没亮” */
+[data-pg-dlconfirm][disabled]{opacity:.5;filter:saturate(.18) brightness(.72);}
+@keyframes pg-dlconfirm-on{0%{box-shadow:0 0 0 0 rgba(59,157,255,.55);}100%{box-shadow:0 0 0 16px rgba(59,157,255,0);}}
+/* 引导顶上的插画：底图走 /dlintro-bg，占大半张卡；文字沉底，遮罩只留底部一条（反馈 2026-12-13 二） */
+[data-pg-dlbig-artimg]{position:absolute;inset:0;pointer-events:none;}
+[data-pg-dlbig-hero][data-pg-dlbig-art]{justify-content:flex-end;min-height:340px;padding:22px 26px 22px;}
+[data-pg-dlbig-hero][data-pg-dlbig-art]::before{content:"";position:absolute;inset:0;z-index:1;pointer-events:none;background:linear-gradient(180deg,rgba(6,9,16,0) 0%,rgba(6,9,16,.05) 44%,rgba(6,9,16,.46) 68%,rgba(6,9,16,.90) 100%);}
+[data-pg-dlbig-hero][data-pg-dlbig-art]::after{display:none;}
+[data-pg-dlbig-hero][data-pg-dlbig-art] [data-pg-dlbig-badge],
+[data-pg-dlbig-hero][data-pg-dlbig-art] [data-pg-dlbig-title],
+[data-pg-dlbig-hero][data-pg-dlbig-art] [data-pg-dlbig-sub]{z-index:2;}
+[data-pg-dlbig-artist]{position:absolute;top:11px;right:12px;z-index:3;font-size:var(--pg-fs-3);font-weight:800;letter-spacing:.2px;color:#f4f7fc;text-decoration:none;padding:3px 10px;border-radius:var(--pg-r-pill);background:rgba(6,9,16,.55);border:1px solid rgba(255,255,255,.2);}
+[data-pg-dlbig-artist]:hover{background:rgba(6,9,16,.78);border-color:rgba(251,191,36,.75);color:#fff;}
 /* 浅色 */
 [data-pg-theme="light"] [data-pg-dlbig-sheet]{background:#fff;border-color:rgba(0,0,0,.14);}
 [data-pg-theme="light"] [data-pg-dlbig-hero]{background:linear-gradient(135deg,#e0f2fe 0%,#f3e8ff 48%,#dcfce7 100%);border-bottom-color:rgba(0,0,0,.10);}
@@ -4196,6 +4222,14 @@ html[data-pg-lib-scrolling] [data-pg-lib-card][data-pg-rainbow]::after{display:n
 [data-pg-theme="light"] [data-pg-dlintro-preview] code{background:#f0fdf4;border-color:#86efac;color:#166534;}
 [data-pg-theme="light"] [data-pg-dlintro-defnote]{color:#6b7280;}
 [data-pg-theme="light"] [data-pg-dlintro-note]{color:#a16207;}
+[data-pg-theme="light"] [data-pg-dlintro-path]{background:#f8fafc;border-color:rgba(0,0,0,.14);color:#1b1e26;}
+[data-pg-theme="light"] [data-pg-dlintro-path]:focus{border-color:rgba(56,189,248,.70);background:#e0f2fe;}
+[data-pg-theme="light"] [data-pg-dlintro-state]{color:#6b7280;}
+[data-pg-theme="light"] [data-pg-dlintro-state][data-ok]{color:#15803d;}
+[data-pg-theme="light"] [data-pg-dlintro-state][data-bad]{color:#b91c1c;}
+[data-pg-theme="light"] [data-pg-dlbig-hero][data-pg-dlbig-art] [data-pg-dlbig-badge]{background:rgba(56,189,248,.22);border-color:rgba(56,189,248,.55);color:#bae6fd;}
+[data-pg-theme="light"] [data-pg-dlbig-hero][data-pg-dlbig-art] [data-pg-dlbig-title]{color:#f8fafc;}
+[data-pg-theme="light"] [data-pg-dlbig-hero][data-pg-dlbig-art] [data-pg-dlbig-sub]{color:#dbe3ef;}
 [data-pg-dlsubdir-body]{display:flex;flex-direction:column;gap:var(--pg-gap-5);padding:16px 26px 0;}
 [data-pg-dlsubdir-row]{display:flex;align-items:center;gap:var(--pg-gap-5);flex-wrap:nowrap;}[data-pg-dlsubdir-row] [data-pg-dlbig-pathlab]{flex:0 0 auto;white-space:nowrap;}
 [data-pg-dlsubdir-code]{flex:1 1 auto;min-width:0;font-size:var(--pg-fs-4);line-height:1.6;padding:7px 11px;border-radius:var(--pg-r-4);background:rgba(127,127,127,.10);border:1px solid rgba(127,127,127,.22);color:#cbd5e1;word-break:break-all;}
@@ -16841,15 +16875,25 @@ function GalleryTab2({ onScopeChanged }) {
           if (seen !== '1' && !seenSrv) {
             dlIntroSeen.current = true
             dlPending.current = opt
+            /* v1.8.0 报错报告（2026-12-13）主 bug：这里原来引用 dlDefaultRoot —— 那是 Settings2
+               里的 useState，runNow 在 GalleryTab2 作用域看不见它，一进分支就 ReferenceError，
+               弹窗弹不出来、轮次也起不来。改为就地取数：
+               · currentRoot：/config 的 downloadRoot / downloadRootResolved（当前生效地址）
+               · defaultRoot：/migrate/status 的 defaultRoot —— 设置页同款口径。
+                 不能拿 downloadRootResolved 充当默认：用户改过地址时它就是用户自己的地址，
+                 拿它当默认会让「确认地址」把自定义地址误判成默认、悄悄写回 C 盘。 */
             try {
-              const cf = await api('/config')
+              const [cf, ms] = await Promise.all([
+                api('/config').catch(() => null),
+                api('/migrate/status').catch(() => null),
+              ])
               const cc = (cf && cf.config) || cf || {}
               setDlIntro({
-                defaultRoot: String(dlDefaultRoot || cc.downloadRootResolved || ''),
+                defaultRoot: String((ms && ms.defaultRoot) || ''),
                 currentRoot: String(cc.downloadRoot || cc.downloadRootResolved || ''),
               })
             } catch (e) {
-              setDlIntro({ defaultRoot: String(dlDefaultRoot || ''), currentRoot: '' })
+              setDlIntro({ defaultRoot: '', currentRoot: '' })
             }
             return { ok: false, reason: 'dl-intro' }
           }

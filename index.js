@@ -208,7 +208,7 @@ const MAX_BODY = 1024 * 1024
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const WORK_CONCURRENCY = Math.max(1, Number(process.env.PIXIV_GALLERY_WORK_CONCURRENCY) || 3)
 
-const GALLERY_VERSION = '1.8.0'
+const GALLERY_VERSION = '1.8.1'
 const GALLERY_REPO = 'https://github.com/splanternQAQ/dsh-pixiv-Kindred-Gallery'
 /* 本次 DSH 启动的身份：前端拿它判断「检索对话要不要清」（换进程＝算一次新的 DSH） */
 const BOOT_ID = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7)
@@ -7044,6 +7044,16 @@ function maybeQueueQuickDownload(id, score) {
       handler: async () => {
         const f = join(PLUGIN_DIR, 'assets', 'update-bg.jpg')
         if (!existsSync(f)) return bad(404, '没有找到更新弹窗底图')
+        return sendFile(f)
+      },
+    },
+
+    /** 下载目录引导弹窗的底图（随插件分发，不联网；1600×1200「天空の花の都」莉莉白 · pixiv 82271708，画师 ばくP） */
+    '/dlintro-bg': {
+      methods: ['GET'],
+      handler: async () => {
+        const f = join(PLUGIN_DIR, 'assets', 'dlintro-bg.jpg')
+        if (!existsSync(f)) return bad(404, '没有找到下载引导弹窗底图')
         return sendFile(f)
       },
     },

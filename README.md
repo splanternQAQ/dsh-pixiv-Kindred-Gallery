@@ -4,7 +4,7 @@
 
 **给 DeepSeek Harness 的本地画廊：跑一轮 → 打分 → 收进作品库 → 学你的口味**
 
-![version](https://img.shields.io/badge/version-1.8.0-ff69b4?style=flat-square)
+![version](https://img.shields.io/badge/version-1.8.1-ff69b4?style=flat-square)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078d4?style=flat-square)
 ![dsh](https://img.shields.io/badge/DSH-0.2.x-4d6bfe?style=flat-square)
 ![license](https://img.shields.io/badge/license-MIT-green?style=flat-square)
@@ -331,6 +331,17 @@ https://www.bilibili.com/video/BV19YWn6CEur
 ---
 
 ## 更新日志（倒序）
+
+### v1.8.1 · 2026-12-13 15:12:00
+
+**修复（v1.8.0 报错报告）**
+- 修复首跑崩溃：`runNow` 首跑分支引用了设置面板作用域里的 `dlDefaultRoot`，`GalleryTab2` 里根本看不见它，一进分支就 `ReferenceError`——「跑一轮」点了没反应、下载目录弹窗弹不出来、轮次也起不来。改为就地从 `/config` + `/migrate/status` 并行取数，任一失败不再连坐。
+- 堵住同类隐患：`downloadRootResolved` 是「当前生效地址」不是「默认地址」，改过目录的用户拿它当默认，会被「确认地址」误判成「已在默认」、悄悄写回 C 盘。默认地址统一从 `/migrate/status` 取（与设置页同口径）。
+
+**下载目录弹窗（用户反馈）**
+- 重做为两颗键：「先不管，下次再说」+「确认地址」。地址输入框直接可改，防抖校验 `/dlroot/check`，改好确认键才亮；熄灯态加了去饱和，深浅主题下一眼「没亮」；点确认前再验一次，防止把防抖没跑完的半截输入写进配置。
+- 盘符选择行撤掉：新用户默认地址本来就是对的，换盘走设置页。
+- 顶部贴画《天空の花の都》（莉莉白，画师 ばくP，pixiv 82271708），约占弹窗三分之二，文字沉底、遮罩只留底部一条；底图 `assets/dlintro-bg.jpg` 随插件分发，走新增 `/dlintro-bg` 路由，右上角挂画师署名链接。
 
 ### v1.8.0 · 2026-12-12 08:32:41
 
@@ -1036,3 +1047,5 @@ npm run check            # 两个都跑
 | 设置与自检 | `/config` `/preferences/*` `/selftest` `/diag` `/preflight` `/netcheck` `/latency` `/vpn/start` `/vpn/status` `/feedback` `/audit` | 网络体检、代理启停、运行时诊断 |
 
 **注意**：本节由 2026-11-04 的代码清点补写，若与当年实际改动不符，以代码为准。此后每个版本请照上面的格式正常追加。
+
+> AI生成
