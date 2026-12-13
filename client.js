@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
 
     /* 这一份前端是哪个版本：跟 /status 回的 version 一比就知道界面是不是旧的。
        插件的前端 bundle 只在启动/刷新时从磁盘取，所以旧的那份里没有新代码，只能整页重取。 */
-    const CLIENT_BUILD = '1.8.2'
+    const CLIENT_BUILD = '1.8.3'
     /* 壁纸轮「每轮软收藏」的当前值：模块级持有，跑一轮时直接塞进 preset，
        不依赖它和 runOnce 是不是同一个组件作用域。 */
     const PG_WALL_BM = { v: 1500 }
@@ -10925,7 +10925,7 @@ function TastePanel({ say }) {
         busy
           ? h('span', { 'data-pg-note2': '', style: { color: '#7dd3fc', fontWeight: 700 } }, prog || '正在准备…')
           : h('span', { 'data-pg-note2': '' }, style?.updatedAt ? '上次分析：' + new Date(style.updatedAt).toLocaleString('zh-CN', { hour12: false }) : '每 7 天读取收藏/关注后也会自动更新'))),
-    h('div', { 'data-pg-note2': '', 'data-pg-tastenote2': '', style: { fontSize: '13px', lineHeight: '1.9', maxWidth: '1080px', margin: '2px 0 10px' } }, "实时分析当前用户的喜好。每完成 3 个卡片就重新计算一次推荐度。画像样本以作品库里的 9/10 分作品为主（约 12 张），再补高分作者的代表作和最近几轮的高分卡片；评分和入库作品越多，结论越准。低分标签会被明显压低，反复打 3 分以下的标签不会「照样推荐」。算法需要不断优化，请尽情提供意见。"),
+    h('div', { 'data-pg-note2': '', 'data-pg-tastenote2': '', style: { fontSize: '13px', lineHeight: '1.9', maxWidth: '1080px', margin: '2px 0 10px' } }, "实时分析当前用户的喜好。每完成 3 个卡片就重新计算一次推荐度。画像样本以作品库里的 9/10 分作品为主（约 12 张），再补高分作者的代表作和最近几轮的高分卡片；评分和入库作品越多，结论越准。低分标签会被明显压低，反复打 3 分以下的标签不会「照样推荐」。壁纸类标签有单独的推荐体系，不参与这里的压低。算法需要不断优化，请尽情提供意见。"),
     taste ? h('div', { 'data-pg-tastenums': '' },
       h('span', {}, '参与计算的评分 ', h('b', {}, String(taste.ratedCount || 0)), ' 件'),
       h('span', {}, '喜爱的标签 ', h('b', {}, String(taste.favoriteCount || 0)), ' 个'),
@@ -17059,7 +17059,7 @@ function GalleryTab2({ onScopeChanged }) {
                     liveMs: Number(g2.timings?.totalMs) || old.liveMs || 0, batch: g2.batch || old.batch,
                     visionPicked: Number(g2.visionPicked) || 0, visionWant: Number(g2.visionWant) || old.visionWant || 0,
                     visionPool: Number(g2.visionPool) || old.visionPool || 0, visionChecked: Number(g2.visionChecked) || 0,
-                    visionPreferred: Number(g2.visionPreferred) || 0, visionMs: Number(g2.visionMs) || 0,
+                    visionHasStyle: g2.visionHasStyle, visionPreferred: Number(g2.visionPreferred) || 0, visionMs: Number(g2.visionMs) || 0,
                     visionError: String(g2.visionError || ''),
                   }
                   : old))
@@ -17105,7 +17105,7 @@ function GalleryTab2({ onScopeChanged }) {
             /* 跑多轮且后面还有轮：这一轮不算「结束」，直接切到「下一轮 · 预检中」，
                充电动画连着走，不再先回绿再重新起一条（「动画跟任务不同步」就是这一下）。 */
             const bMore = Boolean(opt.batch) && Number(opt.batch.i) < Number(opt.batch.n)
-            if (alive.current) setRunProg({ phase: bMore ? 'run' : 'done', staged: got, target: ftarget, candidates: Number(fr.scanned) || 0, images: Number(fr.checked) || 0, thumbs: got, ms: Number(fr.ms) || 0, timings: fr.timings || null, engine: runEngine, visionPicked: vPicked, visionWant: vWant, visionChecked: Number(vi.checked) || 0, visionPreferred: Number(vi.preferred) || 0, visionMs: Number(vi.ms) || 0, visionModel: String(vi.model || ''), visionError: String(vi.error || ''), stage: bMore ? 'preflight' : undefined, prevGot: bMore ? got : undefined, batch: opt.batch ? { ...opt.batch, ...(fr.batch || {}), i: bMore ? Number(opt.batch.i) + 1 : Number(opt.batch.i) } : null })
+            if (alive.current) setRunProg({ phase: bMore ? 'run' : 'done', staged: got, target: ftarget, candidates: Number(fr.scanned) || 0, images: Number(fr.checked) || 0, thumbs: got, ms: Number(fr.ms) || 0, timings: fr.timings || null, engine: runEngine, visionPicked: vPicked, visionWant: vWant, visionChecked: Number(vi.checked) || 0, visionHasStyle: vi.hasStyle, visionPreferred: Number(vi.preferred) || 0, visionMs: Number(vi.ms) || 0, visionModel: String(vi.model || ''), visionError: String(vi.error || ''), stage: bMore ? 'preflight' : undefined, prevGot: bMore ? got : undefined, batch: opt.batch ? { ...opt.batch, ...(fr.batch || {}), i: bMore ? Number(opt.batch.i) + 1 : Number(opt.batch.i) } : null })
             if (runEngine === 'fast') say(`快跑完成：${got} 件（${secs} 秒），缩略图已经就绪；原图没有自动下载，需要时在卡片或作品库里手动下载`, 'good')
             else if (vPicked) say(`${strictLabel}完成：${got} 件（${secs} 秒），其中 AI 看画风精挑 ${vPicked}/${vWant} 件；缩略图已经就绪，原图需要时再手动下载`, 'good')
             else say(`${strictLabel}完成：${got} 件（${secs} 秒），但 AI 精挑这一轮没返回结果（${String(vi.error || '视觉模型没有响应').slice(0, 80)}），已自动回退快跑结果`, 'warn')
@@ -18358,7 +18358,7 @@ h('div', { 'data-pg-themestack': '' },
                     : runProg.stage === 'preflight'
                       ? `开跑前预检：连 pixiv、读预设${Number(runProg.batch?.i) > 1 ? `（上一轮收了 ${runProg.prevGot || 0} 件）` : ''}`
                       : runProg.stage === 'vision'
-                  ? `质检把关中：已看 ${runProg.visionChecked || 0}/${runProg.visionPool || 0} · 画风优选 ${runProg.visionPreferred || 0} 件`
+                  ? `质检把关中：已看 ${runProg.visionChecked || 0}/${runProg.visionPool || 0} · ${runProg.visionHasStyle === false ? '暂无画风画像' : '画风优选 ' + (runProg.visionPreferred || 0) + ' 件'}`
                   : runProg.stage === 'picked'
                     ? '已看够，正在排序收尾…'
                     : `正在收集候选：${runProg.staged || 0} / ${runProg.pool || runProg.target} 件（本轮 ${runProg.target} 张）`),
@@ -18401,7 +18401,7 @@ h('div', { 'data-pg-themestack': '' },
               : `已找到 ${runProg.candidates || 0} 件候选`
             const n2 = `已检 ${runProg.images || 0} 件 · 候选 ${runProg.staged || 0}/${runProg.pool || runProg.target || 0} · 本轮 ${runProg.target || 0} 张`
             const n3 = visionMode
-              ? `已看 ${runProg.visionChecked || 0}/${runProg.visionPool || 0} · 精挑 ${runProg.visionPicked || 0}/${runProg.visionWant || 8} · 优选 ${runProg.visionPreferred || 0}`
+              ? `已看 ${runProg.visionChecked || 0}/${runProg.visionPool || 0} · 精挑 ${runProg.visionPicked || 0}/${runProg.visionWant || 8} · ${runProg.visionHasStyle === false ? '暂无画风画像' : '优选 ' + (runProg.visionPreferred || 0)}`
               : '本轮不启质检，全部交给买手'
             return h('div', { 'data-pg-runstages': '' },
               h('div', { 'data-pg-runstage': 'scan', 'data-state': s1 },

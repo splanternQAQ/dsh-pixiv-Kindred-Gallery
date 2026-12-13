@@ -4,7 +4,7 @@
 
 **给 DeepSeek Harness 的本地画廊：跑一轮 → 打分 → 收进作品库 → 学你的口味**
 
-![version](https://img.shields.io/badge/version-1.8.2-ff69b4?style=flat-square)
+![version](https://img.shields.io/badge/version-1.8.3-ff69b4?style=flat-square)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078d4?style=flat-square)
 ![dsh](https://img.shields.io/badge/DSH-0.2.x-4d6bfe?style=flat-square)
 ![license](https://img.shields.io/badge/license-MIT-green?style=flat-square)
@@ -331,6 +331,17 @@ https://www.bilibili.com/video/BV19YWn6CEur
 ---
 
 ## 更新日志（倒序）
+
+### v1.8.3 · 2026-12-14 02:38:00
+
+**口味画像（主人 2026-12-14）**
+- 壁纸类标签（壁紙/壁纸/wallpaper/桌面向等）不再进口味学习：壁纸轮有自己的推荐体系（专用预设、软收藏门槛、宽高比淘汰线），评壁纸轮时的低分只是「这张当壁纸不合适」，不代表讨厌这个标签。修前「壁紙 -0.69」会出现在压低名单里，还会反过来压制普通轮的壁纸类作品。
+- 对照样、普通标签的学习不受影响；壁纸标签也不会再进喜爱标签的兜底列表。
+
+**视觉精挑（外部贡献的验收与入库）**
+- 评分口径与偏好打通：视觉精挑的提示词不再写死「幼女向」判断，改为把本轮目标标签、加分项、喜爱标签、历史高分/低分趋势作为「本轮偏好」传给视觉模型；无偏好时按构图、用色与完成度评分，不预设年龄、体型、题材。
+- 「画风优选」不再误导：无画风画像时明确显示「暂无画风画像，相似度未评估」（UI + 日志 + 事件三处），不再一律显示「画风优选 0 件」。
+- 喜爱标签最小长度从 2 放宽到 1（日文单字标签不再被丢掉）。
 
 ### v1.8.2 · 2026-12-14 01:36:00
 
