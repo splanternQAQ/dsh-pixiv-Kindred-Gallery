@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
 
     /* 这一份前端是哪个版本：跟 /status 回的 version 一比就知道界面是不是旧的。
        插件的前端 bundle 只在启动/刷新时从磁盘取，所以旧的那份里没有新代码，只能整页重取。 */
-    const CLIENT_BUILD = '1.8.3'
+    const CLIENT_BUILD = '1.8.4'
     /* 壁纸轮「每轮软收藏」的当前值：模块级持有，跑一轮时直接塞进 preset，
        不依赖它和 runOnce 是不是同一个组件作用域。 */
     const PG_WALL_BM = { v: 1500 }
@@ -20050,11 +20050,12 @@ h('div', { 'data-pg-themestack': '' },
           { hint: 'Pixiv 知心画廊' },
           { label: '收起侧栏（放出来去设置界面）', run: () => { void pgHideSidebar() } },
         ]
-        const SidebarIcon = () => h('button', {
+        // 宿主在 0.2 / 0.3 都为 sidebar.panellist 提供外层按钮；这里只画图标，避免按钮嵌套。
+        const SidebarIcon = () => h('span', {
           'data-pg-sideicon': '',
+          'aria-hidden': true,
           title: 'Pixiv 知心画廊（右键可收起）',
           onContextMenu: (ev) => pgSideMenuOpen(ev, pgSideMenuItems()),
-          onClick: () => { try { layoutSvc?.selectPanel?.('pixiv-gallery') } catch { /* ignore */ } },
         }, h('span', {}, '画'))
         const mountShell = (cfg = {}) => {
           try { offPanel?.() } catch { /* ignore */ }
@@ -20066,10 +20067,19 @@ h('div', { 'data-pg-themestack': '' },
             try {
               offMore = slots.inject('sidebar.panellist.actions', () => slots.register({
                 name: 'sidebar.panellist.actions', id: 'pixiv-gallery-more', order: 6, label: '知心画廊',
-              }, () => h('button', {
+              }, (props) => h('button', {
+                type: 'button', role: 'menuitem',
                 'data-pg-sideicon': '', title: 'Pixiv 知心画廊（右键可收起）',
                 onContextMenu: (ev) => pgSideMenuOpen(ev, pgSideMenuItems()),
-                onClick: () => { try { layoutSvc?.selectPanel?.('pixiv-gallery') } catch { /* ignore */ } },
+                onClick: () => {
+                  // collapseToMore 时没有 sidebar.panellist 注册，宿主 onOpen 的 entries 里找不到画廊；
+                  // main 槽仍然已注册，直接 selectPanel 在 0.2 / 0.3 都可打开。
+                  try { props?.onDismiss?.() } catch { /* ignore */ }
+                  try {
+                    if (typeof layoutSvc?.selectPanel === 'function') layoutSvc.selectPanel('pixiv-gallery')
+                    else props?.onOpen?.('pixiv-gallery')
+                  } catch { /* ignore */ }
+                },
               }, h('span', {}, '画'), '知心画廊')))
             } catch { /* ignore */ }
           } else if (sideOn) {

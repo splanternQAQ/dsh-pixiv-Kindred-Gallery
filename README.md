@@ -4,9 +4,9 @@
 
 **给 DeepSeek Harness 的本地画廊：跑一轮 → 打分 → 收进作品库 → 学你的口味**
 
-![version](https://img.shields.io/badge/version-1.8.3-ff69b4?style=flat-square)
+![version](https://img.shields.io/badge/version-1.8.4-ff69b4?style=flat-square)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078d4?style=flat-square)
-![dsh](https://img.shields.io/badge/DSH-0.2.x-4d6bfe?style=flat-square)
+![dsh](https://img.shields.io/badge/DSH-0.2.x%20%2F%200.3.x-4d6bfe?style=flat-square)
 ![license](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 ![telemetry](https://img.shields.io/badge/telemetry-none-2ea043?style=flat-square)
 ![local](https://img.shields.io/badge/data-只存本机-8b5cf6?style=flat-square)
@@ -331,6 +331,13 @@ https://www.bilibili.com/video/BV19YWn6CEur
 ---
 
 ## 更新日志（倒序）
+
+### v1.8.4 · 2026-12-15
+
+**DSH 0.3 兼容**
+- 在 DSH 0.3.0-rc.2（Node 24.22.3 / React 19）真实加载验证；保留 DSH 0.2.x 支持，不提高插件最低 Node 版本，也不移除旧接口。
+- 侧栏图标不再渲染成「按钮套按钮」，点击仍由 0.2 / 0.3 共用的宿主外层按钮处理；「更多」菜单通过两版共用的主面板选择接口打开画廊，并正确关闭菜单。
+- `connection.fetch` 的 GET / HEAD 注册改用公开契约中的 `buffered`；报告会话排序同时兼容新版毫秒时间戳与旧版 ISO 时间。
 
 ### v1.8.3 · 2026-12-14 02:38:00
 

@@ -208,7 +208,7 @@ const MAX_BODY = 1024 * 1024
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const WORK_CONCURRENCY = Math.max(1, Number(process.env.PIXIV_GALLERY_WORK_CONCURRENCY) || 3)
 
-const GALLERY_VERSION = '1.8.3'
+const GALLERY_VERSION = '1.8.4'
 const GALLERY_REPO = 'https://github.com/splanternQAQ/dsh-pixiv-Kindred-Gallery'
 /* 本次 DSH 启动的身份：前端拿它判断「检索对话要不要清」（换进程＝算一次新的 DSH） */
 const BOOT_ID = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7)
@@ -2110,7 +2110,8 @@ const fetchPixivAjax = async (path) => {
       const fresh = list
         .map((snap) => snap?.header || snap)
         .filter((h) => h?.id && h?.cwd && norm(h.cwd) === target && !knownIds.has(String(h.id)))
-        .sort((a, b) => (Date.parse(b.createdAt || '') || 0) - (Date.parse(a.createdAt || '') || 0))
+        // 0.3 的 createdAt 是毫秒时间戳，旧版可能是 ISO 字符串；两种都能正确排序。
+        .sort((a, b) => (Number(b.createdAt) || Date.parse(b.createdAt || '') || 0) - (Number(a.createdAt) || Date.parse(a.createdAt || '') || 0))
       if (fresh.length) {
         const h = fresh[0]
         let attached = false
@@ -10328,7 +10329,8 @@ export function apply(ctx) {
           const dispose = fetchHost.register({
             path: API_BASE + path,
             methods: route.methods,
-            requestBody: route.methods.some((m) => m !== 'GET' && m !== 'HEAD') ? 'buffered' : 'none',
+            // 公开契约只有 buffered / streaming；GET/HEAD 不读取 body，buffered 同样适用。
+            requestBody: 'buffered',
             fetch: async (request) => {
               try {
                 const url = new URL(request.url)
